@@ -951,7 +951,7 @@ function closeEditModal() {
 }
 
 // SSL选项控制
-$('#sslEnabled').on('change', function() {
+$('#proxySSL').on('change', function() {
     if ($(this).is(':checked')) {
         $('#sslOptions').slideDown(200);
     } else {
@@ -1084,7 +1084,7 @@ $('.confirm-btn-proxy').on('click', function () {
         var formData = $('#addProxyForm').serialize() + '&func=proxyadd';
         
         // 处理SSL复选框
-        if ($('#sslEnabled').is(':checked')) {
+        if ($('#proxySSL').is(':checked')) {
             formData += '&ssl_enabled=true';
         } else {
             formData += '&ssl_enabled=false';

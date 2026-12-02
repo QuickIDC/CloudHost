@@ -1,0 +1,111 @@
+<div class="qc-wrap">
+    <link rel="stylesheet" href="/plugins/server/idcsmart_common/module/quickidc/templates/common.css">
+    <div class="qc-msg" id="qc-msg"></div>
+
+    {if $error_msg}
+    <div class="qc-alert">{$error_msg}</div>
+    {/if}
+
+    <div class="qc-card">
+        <div class="qc-card-head">
+            <span>公网 IPv4</span>
+            <span class="qc-muted">已使用 {$current_count} / {$ipv4_limit}</span>
+        </div>
+
+        <form class="qc-form" id="qc-ipv4-form">
+            <div class="qc-field">
+                <label>备注</label>
+                <input class="qc-input" type="text" name="description" maxlength="120" placeholder="如 Web 服务，可选">
+            </div>
+            <div class="qc-field">
+                <label>&nbsp;</label>
+                <button class="qc-btn qc-btn-primary" type="submit">绑定公网 IPv4</button>
+            </div>
+        </form>
+
+        <div class="qc-table-wrap">
+            <table class="qc-table">
+                <thead>
+                <tr>
+                    <th>公网 IPv4</th>
+                    <th>内网地址</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                </tr>
+                </thead>
+                <tbody>
+                {if $list}
+                {foreach $list as $vo}
+                <tr>
+                    <td><code>{$vo.public_ipv4}</code></td>
+                    <td>{$vo.lan_addr}</td>
+                    <td class="qc-desc">{$vo.description}</td>
+                    <td>
+                        <button class="qc-btn qc-btn-danger qc-btn-sm qc-ipv4-del" type="button" data-ip="{$vo.public_ipv4}">删除</button>
+                    </td>
+                </tr>
+                {/foreach}
+                {else /}
+                <tr>
+                    <td colspan="4" class="qc-empty">暂无公网 IPv4 绑定</td>
+                </tr>
+                {/if}
+                </tbody>
+            </table>
+        </div>
+        <p class="qc-tip">公网 IPv4 通过主控的 1:1 NAT 映射到实例内网地址，添加后即可从公网访问。</p>
+    </div>
+
+    <script>window.QC_API = "{$MODULE_CUSTOM_API}";</script>
+    <script src="/plugins/server/idcsmart_common/module/quickidc/templates/common.js"></script>
+    <script>
+        (function () {
+            var form = document.getElementById('qc-ipv4-form');
+            if (form) {
+                form.addEventListener('submit', function (event) {
+                    event.preventDefault();
+                    var button = form.querySelector('button[type="submit"]');
+                    var data = new FormData(form);
+                    var payload = {};
+                    data.forEach(function (value, key) {
+                        payload[key] = value;
+                    });
+                    qcBusy(button, true);
+                    qcPost('ipv4Add', payload).then(function (res) {
+                        qcBusy(button, false);
+                        if (res && res.status == 200) {
+                            qcShow('绑定成功，正在刷新...', true);
+                            qcRefresh();
+                        } else {
+                            qcShow((res && res.msg) || '绑定失败', false);
+                        }
+                    }).catch(function () {
+                        qcBusy(button, false);
+                        qcShow('网络请求失败', false);
+                    });
+                });
+            }
+
+            document.querySelectorAll('.qc-ipv4-del').forEach(function (button) {
+                button.addEventListener('click', function () {
+                    if (!confirm('确定删除该公网 IPv4 绑定吗？')) {
+                        return;
+                    }
+                    qcBusy(button, true);
+                    qcPost('ipv4Del', {'public_ipv4': button.dataset.ip}).then(function (res) {
+                        qcBusy(button, false);
+                        if (res && res.status == 200) {
+                            qcShow('删除成功，正在刷新...', true);
+                            qcRefresh();
+                        } else {
+                            qcShow((res && res.msg) || '删除失败', false);
+                        }
+                    }).catch(function () {
+                        qcBusy(button, false);
+                        qcShow('网络请求失败', false);
+                    });
+                });
+            });
+        })();
+    </script>
+</div>

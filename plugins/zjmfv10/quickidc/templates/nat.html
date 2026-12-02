@@ -1,0 +1,136 @@
+<div class="qc-wrap">
+    <link rel="stylesheet" href="/plugins/server/idcsmart_common/module/quickidc/templates/common.css">
+    <div class="qc-msg" id="qc-msg"></div>
+
+    {if $error_msg}
+    <div class="qc-alert">{$error_msg}</div>
+    {/if}
+
+    <div class="qc-card">
+        <div class="qc-card-head">
+            <span>NAT 端口转发</span>
+            <span class="qc-muted">已使用 {$current_count} / {$nat_limit}</span>
+        </div>
+
+        <form class="qc-form" id="qc-nat-form">
+            <div class="qc-field">
+                <label>内网起始端口</label>
+                <input class="qc-input" type="number" name="sport" min="1" max="65535" required placeholder="如 22">
+            </div>
+            <div class="qc-field">
+                <label>外网起始端口</label>
+                <input class="qc-input" type="number" name="dport" min="10000" max="65535" placeholder="留空自动分配">
+            </div>
+            <div class="qc-field">
+                <label>端口数量</label>
+                <input class="qc-input" type="number" name="port_count" min="1" max="50" value="1">
+            </div>
+            <div class="qc-field">
+                <label>备注</label>
+                <input class="qc-input" type="text" name="description" maxlength="120" placeholder="可选">
+            </div>
+            <div class="qc-field">
+                <label>&nbsp;</label>
+                <button class="qc-btn qc-btn-primary" type="submit">创建转发</button>
+            </div>
+        </form>
+
+        <div class="qc-table-wrap">
+            <table class="qc-table">
+                <thead>
+                <tr>
+                    <th>外网端口</th>
+                    <th>内网端口</th>
+                    <th>协议</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                </tr>
+                </thead>
+                <tbody>
+                {if $list}
+                {foreach $list as $vo}
+                <tr>
+                    <td>
+                        {if $vo.external_port_end > 0}
+                        {$vo.external_port} - {$vo.external_port_end}
+                        {else /}
+                        {$vo.external_port}
+                        {/if}
+                    </td>
+                    <td>
+                        {if $vo.internal_port_end > 0}
+                        {$vo.internal_port} - {$vo.internal_port_end}
+                        {else /}
+                        {$vo.internal_port}
+                        {/if}
+                    </td>
+                    <td>{$vo.protocol}</td>
+                    <td class="qc-desc">{$vo.description}</td>
+                    <td>
+                        <button class="qc-btn qc-btn-danger qc-btn-sm qc-nat-del" type="button" data-indexes="{$vo.indexes_csv}">删除</button>
+                    </td>
+                </tr>
+                {/foreach}
+                {else /}
+                <tr>
+                    <td colspan="5" class="qc-empty">暂无 NAT 转发规则</td>
+                </tr>
+                {/if}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <script>window.QC_API = "{$MODULE_CUSTOM_API}";</script>
+    <script src="/plugins/server/idcsmart_common/module/quickidc/templates/common.js"></script>
+    <script>
+        (function () {
+            var form = document.getElementById('qc-nat-form');
+            if (form) {
+                form.addEventListener('submit', function (event) {
+                    event.preventDefault();
+                    var button = form.querySelector('button[type="submit"]');
+                    var data = new FormData(form);
+                    var payload = {};
+                    data.forEach(function (value, key) {
+                        payload[key] = value;
+                    });
+                    qcBusy(button, true);
+                    qcPost('natAdd', payload).then(function (res) {
+                        qcBusy(button, false);
+                        if (res && res.status == 200) {
+                            qcShow('创建成功，正在刷新...', true);
+                            qcRefresh();
+                        } else {
+                            qcShow((res && res.msg) || '创建失败', false);
+                        }
+                    }).catch(function () {
+                        qcBusy(button, false);
+                        qcShow('网络请求失败', false);
+                    });
+                });
+            }
+
+            document.querySelectorAll('.qc-nat-del').forEach(function (button) {
+                button.addEventListener('click', function () {
+                    if (!confirm('确定删除该转发规则吗？')) {
+                        return;
+                    }
+                    qcBusy(button, true);
+                    qcPost('natDel', {'indexes': button.dataset.indexes}).then(function (res) {
+                        qcBusy(button, false);
+                        if (res && res.status == 200) {
+                            qcShow('删除成功，正在刷新...', true);
+                            qcRefresh();
+                        } else {
+                            qcShow((res && res.msg) || '删除失败', false);
+                        }
+                    }).catch(function () {
+                        qcBusy(button, false);
+                        qcShow('网络请求失败', false);
+                    });
+                });
+            });
+        })();
+    </script>
+</div>

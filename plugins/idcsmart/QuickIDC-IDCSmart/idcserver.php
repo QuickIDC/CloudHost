@@ -4,16 +4,240 @@ use app\common\logic\RunMap;
 use app\common\model\HostModel;
 use think\Db;
 
-define('IDCSERVER_DEBUG', true);
+define('IDCSERVER_DEBUG', false);
 
-// 调试日志输出函数
+// 调试日志输出函数（不记录 Token / 密码等敏感字段）
 function idcserver_debug($message, $data = null) {
     if (!IDCSERVER_DEBUG) return;
-    $log = '[LXD-DEBUG] ' . $message;
+    if (is_array($data)) {
+        foreach (['accesshash', 'serveraccesshash', 'password', 'serverpassword'] as $key) {
+            if (isset($data[$key])) $data[$key] = '***';
+        }
+    }
+    $log = '[IDCSERVER] ' . $message;
     if ($data !== null) {
         $log .= ' | Data: ' . json_encode($data, JSON_UNESCAPED_UNICODE);
     }
     error_log($log);
+}
+
+// ============================================================================
+// HTTP / CSRF 基础能力
+//
+// Go 版主控对所有非 GET 请求启用了 CSRF 校验（即使使用 Bearer Token），
+// 因此插件必须先取 /api/csrf-token，再在写请求里带 X-CSRF-Token。
+// ============================================================================
+
+function idcserver_isSecure($params)
+{
+    $value = strtolower(trim((string)($params['server_secure'] ?? $params['serversecure'] ?? '')));
+    return in_array($value, ['on', '1', 'true', 'yes', 'https'], true);
+}
+
+function idcserver_buildBaseUrl($params)
+{
+    // 与原插件保持一致：优先使用服务器 IP，未填写时再回落到主机名
+    $host = trim((string)($params['server_ip'] ?? $params['serverip'] ?? ''));
+    if ($host === '') {
+        $host = trim((string)($params['serverhostname'] ?? ''));
+    }
+    $host = preg_replace('#^https?://#i', '', $host);
+    $host = rtrim($host, '/');
+    if ($host === '') {
+        return '';
+    }
+
+    $port = trim((string)($params['port'] ?? $params['serverport'] ?? ''));
+    $hostOnly = $host;
+
+    if (preg_match('#^\[([^\]]+)\](?::(\d+))?$#', $host, $matches)) {
+        $hostOnly = $matches[1];
+        if (!empty($matches[2])) {
+            $port = $matches[2];
+        }
+    } elseif (substr_count($host, ':') === 1) {
+        list($name, $portText) = explode(':', $host, 2);
+        if (ctype_digit($portText)) {
+            $hostOnly = $name;
+            $port = $portText;
+        }
+    }
+
+    if (strpos($hostOnly, ':') !== false) {
+        $hostOnly = '[' . trim($hostOnly, '[]') . ']';
+    }
+
+    $base = (idcserver_isSecure($params) ? 'https' : 'http') . '://' . $hostOnly;
+    if ($port !== '') {
+        $base .= ':' . $port;
+    }
+    return $base;
+}
+
+function idcserver_path($value)
+{
+    return rawurlencode((string)$value);
+}
+
+// 发送原始请求，返回 [解析后的数组|null, HTTP 状态码, 原始响应, curl 错误码]
+function idcserver_rawRequest($params, $method, $path, $payload = null, $contentType = 'application/json', $extraHeaders = [])
+{
+    $baseUrl = idcserver_buildBaseUrl($params);
+    if (preg_match('#^https?://#i', $path)) {
+        $url = $path;
+    } else {
+        if ($baseUrl === '') {
+            return [null, 0, null, 6]; // CURLE_COULDNT_RESOLVE_HOST
+        }
+        $url = $baseUrl . '/' . ltrim($path, '/');
+    }
+
+    $headers = ['Accept: application/json'];
+    $token = trim((string)($params['accesshash'] ?? ''));
+    if ($token !== '') {
+        $headers[] = 'Authorization: Bearer ' . $token;
+    }
+    if ($payload !== null) {
+        $headers[] = 'Content-Type: ' . $contentType;
+    }
+    foreach ($extraHeaders as $header) {
+        $headers[] = $header;
+    }
+
+    $curl = curl_init();
+    $options = [
+        CURLOPT_URL            => $url,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_ENCODING       => '',
+        CURLOPT_MAXREDIRS      => 5,
+        CURLOPT_TIMEOUT        => 30,
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
+        CURLOPT_CUSTOMREQUEST  => strtoupper($method),
+        CURLOPT_HTTPHEADER     => $headers,
+        CURLOPT_SSL_VERIFYPEER => false,
+        CURLOPT_SSL_VERIFYHOST => false,
+    ];
+    if (defined('CURL_SSLVERSION_TLSv1_2')) {
+        $options[CURLOPT_SSLVERSION] = CURL_SSLVERSION_TLSv1_2;
+    }
+    if ($payload !== null) {
+        $options[CURLOPT_POSTFIELDS] = $payload;
+    }
+    curl_setopt_array($curl, $options);
+
+    $raw      = curl_exec($curl);
+    $errno    = curl_errno($curl);
+    $error    = curl_error($curl);
+    $httpCode = (int)curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    curl_close($curl);
+
+    if ($errno) {
+        idcserver_debug('请求失败', ['url' => $url, 'errno' => $errno, 'error' => $error]);
+        return [null, 0, null, $errno];
+    }
+
+    $decoded = json_decode($raw, true);
+    if (!is_array($decoded)) {
+        $decoded = null;
+    }
+    idcserver_debug('请求完成', [
+        'method' => strtoupper($method),
+        'url'    => $url,
+        'http'   => $httpCode,
+        'code'   => isset($decoded['code']) ? $decoded['code'] : null,
+    ]);
+
+    return [$decoded, $httpCode, $raw, 0];
+}
+
+function idcserver_csrfToken($params, $force = false)
+{
+    static $cache = [];
+    $key = idcserver_buildBaseUrl($params) . '|' . trim((string)($params['accesshash'] ?? ''));
+    if (!$force && !empty($cache[$key])) {
+        return $cache[$key];
+    }
+
+    list($decoded) = idcserver_rawRequest($params, 'GET', '/api/csrf-token', null, 'application/json');
+    if (is_array($decoded) && !empty($decoded['csrf_token'])) {
+        $cache[$key] = $decoded['csrf_token'];
+        return $cache[$key];
+    }
+
+    return '';
+}
+
+function idcserver_normalizeResponse($decoded, $httpCode)
+{
+    if (!is_array($decoded)) {
+        return ['code' => 500, 'msg' => '服务器返回了无效的响应格式'];
+    }
+    if (isset($decoded['error']) && !isset($decoded['msg'])) {
+        $decoded['msg'] = $decoded['error'];
+    }
+    if (!isset($decoded['code'])) {
+        $decoded['code'] = $httpCode >= 400 ? $httpCode : 200;
+    }
+    return $decoded;
+}
+
+// 统一请求入口：自动处理 CSRF、TLS、JSON 解码与 403 重试
+function idcserver_http($params, $method, $path, $payload = null, $contentType = 'application/json')
+{
+    $method = strtoupper($method);
+    $needsCsrf = !in_array($method, ['GET', 'HEAD', 'OPTIONS'], true);
+    $headers = [];
+
+    if ($needsCsrf) {
+        $csrf = idcserver_csrfToken($params);
+        if ($csrf !== '') {
+            $headers[] = 'X-CSRF-Token: ' . $csrf;
+        }
+    }
+
+    list($decoded, $httpCode, $raw, $errno) = idcserver_rawRequest(
+        $params, $method, $path, $payload, $contentType, $headers
+    );
+    if ($errno) {
+        return null;
+    }
+
+    // CSRF Token 可能因主控重启而失效，重取一次再重试
+    if ($needsCsrf && $httpCode === 403 && is_string($raw) && stripos($raw, 'CSRF') !== false) {
+        $csrf = idcserver_csrfToken($params, true);
+        if ($csrf !== '') {
+            list($decoded, $httpCode) = idcserver_rawRequest(
+                $params, $method, $path, $payload, $contentType, ['X-CSRF-Token: ' . $csrf]
+            );
+        }
+    }
+
+    return idcserver_normalizeResponse($decoded, $httpCode);
+}
+
+function idcserver_hostName($params)
+{
+    $name = trim((string)($params['configoptions']['host_name'] ?? ''));
+    return $name !== '' ? $name : 'default';
+}
+
+function idcserver_vmUuid($params)
+{
+    return trim((string)($params['domain'] ?? ''));
+}
+
+function idcserver_outputJson($payload)
+{
+    if (!headers_sent()) {
+        header('Content-Type: application/json; charset=utf-8');
+        header('Cache-Control: no-cache, no-store, must-revalidate');
+        header('Pragma: no-cache');
+        header('Expires: 0');
+    }
+    echo json_encode($payload);
+    exit;
 }
 
 // 插件元数据信息
@@ -22,7 +246,7 @@ function idcserver_MetaData()
     return [
         'DisplayName' => '魔方财务-QuickIDC对接模块',
         'APIVersion'  => '0.0.1',
-        'HelpDoc'     => 'https://github.com/QuickIDC/QuickIDC-Client',
+        'HelpDoc'     => 'https://github.com/QuickIDC/CloudHost',
     ];
 }
 
@@ -195,6 +419,14 @@ function idcserver_ConfigOptions()
             'default'     => '0',
             'key'         => 'dat_all',
         ],
+        // 可选：主控套餐名。填写后资源规格与配额以主控套餐为准
+        'plan_name' => [
+            'type'        => 'text',
+            'name'        => '主控套餐名称',
+            'description' => '可选。填写后 CPU/内存/磁盘与配额以主控套餐为准',
+            'default'     => '',
+            'key'         => 'plan_name',
+        ],
     ];
 }
 
@@ -285,95 +517,94 @@ function idcserver_ClientAreaOutput($params, $key)
 {
     idcserver_debug('ClientAreaOutput调用', ['key' => $key, 'action' => $_GET['action'] ?? null]);
 
-    if (isset($_GET['action'])) {
-        $action = $_GET['action'];
-        idcserver_debug('处理API请求', ['action' => $action, 'domain' => $params['domain'] ?? null]);
+    if (isset($_GET['action']) && $_GET['action'] !== '') {
+        if (!is_string($_GET['action'])) {
+            idcserver_outputJson(['code' => 400, 'msg' => '参数错误']);
+        }
+        $action  = (string)$_GET['action'];
+        $hs_name = idcserver_hostName($params);
+        $vm_uuid = idcserver_vmUuid($params);
 
-        if (empty($params['domain'])) {
-            header('Content-Type: application/json');
-            echo json_encode(['code' => 400, 'msg' => '容器域名未设置']);
-            exit;
+        if ($vm_uuid === '') {
+            idcserver_outputJson(['code' => 400, 'msg' => '容器域名未设置']);
         }
 
         if ($action === 'natcheck') {
-            header('Content-Type: application/json');
-            echo json_encode(idcserver_natcheck($params));
-            exit;
+            idcserver_outputJson(idcserver_natcheck($params));
         }
 
         if ($action === 'proxycheck') {
-            header('Content-Type: application/json');
-            echo json_encode(idcserver_proxycheck($params));
-            exit;
+            idcserver_outputJson(idcserver_proxycheck($params));
         }
 
-        // 获取临时凭据，用于跳转到QuickIDC管理页面
+        // 获取临时凭据，用于跳转到 QuickIDC 管理页面
         if ($action === 'get_temp_token' || $action === 'openidc_manage') {
-            header('Content-Type: application/json');
-            echo json_encode(idcserver_getTempToken($params));
-            exit;
+            idcserver_outputJson(idcserver_getTempToken($params));
         }
 
-        // 电源控制操作
-        if (in_array($action, ['on', 'off', 'reboot', 'suspend', 'unsuspend'])) {
-            header('Content-Type: application/json');
+        // 电源控制操作：Go 版同时接受语义值与 S_/H_/A_ 指令
+        if (in_array($action, ['on', 'off', 'reboot', 'suspend', 'unsuspend'], true)) {
             $powerMap = [
-                'on'         => 'S_START',
-                'off'        => 'H_CLOSE',
-                'reboot'     => 'S_RESET',
-                'suspend'    => 'A_PAUSE',
-                'unsuspend'  => 'S_START',
+                'on'        => 'S_START',
+                'off'       => 'H_CLOSE',
+                'reboot'    => 'S_RESET',
+                'suspend'   => 'A_PAUSE',
+                'unsuspend' => 'A_WAKED',
             ];
-            $hs_name = $params['configoptions']['host_name'] ?? 'default';
-            $vm_uuid = $params['domain'];
-            $powerData = [
-                'url'  => '/api/client/powers/' . $hs_name . '/' . $vm_uuid,
+            $powerRes = idcserver_JSONCurl($params, [
+                'url'  => '/api/client/powers/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
                 'type' => 'application/json',
                 'data' => ['action' => $powerMap[$action]],
-            ];
-            $powerRes = idcserver_JSONCurl($params, $powerData, 'POST');
-            echo json_encode(isset($powerRes['code']) && $powerRes['code'] == 200
+            ], 'POST');
+            idcserver_outputJson(isset($powerRes['code']) && $powerRes['code'] == 200
                 ? ['status' => 'success', 'msg' => $powerRes['msg'] ?? '操作成功']
                 : ['status' => 'error', 'msg' => $powerRes['msg'] ?? '操作失败']);
-            exit;
         }
 
-        // VNC控制台
+        // VNC 控制台
         if ($action === 'vnc') {
-            header('Content-Type: application/json');
-            echo json_encode(idcserver_vnc($params));
-            exit;
+            idcserver_outputJson(idcserver_vnc($params));
         }
 
-        $hs_name = $params['configoptions']['host_name'] ?? 'default';
-        $vm_uuid = $params['domain'];
+        switch ($action) {
+            case 'getinfo':
+            case 'getstats':
+            case 'gettraffic':
+            case 'getinfoall':
+                $res = idcserver_fetchDetail($params);
+                break;
 
-        $apiEndpoints = [
-            'getinfo'    => '/api/client/detail/' . $hs_name . '/' . $vm_uuid,
-            'getstats'   => '/api/client/detail/' . $hs_name . '/' . $vm_uuid,
-            'gettraffic' => '/api/client/detail/' . $hs_name . '/' . $vm_uuid,
-            'getinfoall' => '/api/client/detail/' . $hs_name . '/' . $vm_uuid,
-            'natlist'    => '/api/client/natget/' . $hs_name . '/' . $vm_uuid,
-            'ipv4list'   => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid,
-            'ipv6list'   => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid,
-            'proxylist'  => '/api/client/proxys/detail/' . $hs_name . '/' . $vm_uuid,
-        ];
+            case 'natlist':
+                $res = idcserver_Curl($params, [
+                    'url'  => '/api/client/natget/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
+                    'type' => 'application/x-www-form-urlencoded',
+                    'data' => [],
+                ], 'GET');
+                break;
 
-        $apiEndpoint = $apiEndpoints[$action] ?? '';
+            case 'ipv4list':
+                $res = idcserver_publicIPList($params);
+                break;
 
-        if (!$apiEndpoint) {
-            header('Content-Type: application/json');
-            echo json_encode(['code' => 400, 'msg' => '不支持的操作: ' . $action]);
-            exit;
+            case 'ipv6list':
+                $res = idcserver_Curl($params, [
+                    'url'  => '/api/client/ipaddr/detail/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
+                    'type' => 'application/x-www-form-urlencoded',
+                    'data' => [],
+                ], 'GET');
+                break;
+
+            case 'proxylist':
+                $res = idcserver_Curl($params, [
+                    'url'  => '/api/client/proxys/detail/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
+                    'type' => 'application/x-www-form-urlencoded',
+                    'data' => [],
+                ], 'GET');
+                break;
+
+            default:
+                idcserver_outputJson(['code' => 400, 'msg' => '不支持的操作: ' . $action]);
         }
-
-        $requestData = [
-            'url'  => $apiEndpoint . '?_t=' . time(),
-            'type' => 'application/x-www-form-urlencoded',
-            'data' => [],
-        ];
-
-        $res = idcserver_Curl($params, $requestData, 'GET');
 
         if ($res === null) {
             $res = ['code' => 500, 'msg' => '连接服务器失败'];
@@ -383,283 +614,488 @@ function idcserver_ClientAreaOutput($params, $key)
             $res = idcserver_TransformAPIResponse($action, $res);
         }
 
-        header('Content-Type: application/json');
-        header('Cache-Control: no-cache, no-store, must-revalidate');
-        header('Pragma: no-cache');
-        header('Expires: 0');
-        echo json_encode($res);
-        exit;
+        idcserver_outputJson($res);
     }
 
-    if ($key == 'info') {
+    if ($key === 'info') {
         return [
             'template' => 'templates/info.html',
             'vars'     => [],
         ];
     }
 
-    if ($key == 'nat_acl') {
-        // 使用正确的API端点获取NAT列表
-        $hs_name = $params['configoptions']['host_name'] ?? 'default';
-        $vm_uuid = $params['domain'];
-        
-        $requestData = [
-            'url'  => '/api/client/natget/' . $hs_name . '/' . $vm_uuid . '?_t=' . time(),
+    if ($key === 'nat_acl') {
+        $hs_name = idcserver_hostName($params);
+        $vm_uuid = idcserver_vmUuid($params);
+
+        $res = idcserver_Curl($params, [
+            'url'  => '/api/client/natget/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
             'type' => 'application/x-www-form-urlencoded',
             'data' => [],
-        ];
-        $res = idcserver_Curl($params, $requestData, 'GET');
+        ], 'GET');
 
         $nat_limit = intval($params['configoptions']['nat_limit'] ?? 5);
-        $current_count = idcserver_getNATRuleCount($params);
+        $rawNat    = is_array($res['data'] ?? null) ? $res['data'] : [];
+        $current_count = count($rawNat);
 
         return [
             'template' => 'templates/nat.html',
             'vars'     => [
-                'list' => $res['data'] ?? [],
-                'msg'  => $res['msg'] ?? '',
-                'nat_limit' => $nat_limit,
-                'current_count' => $current_count,
+                'list'            => idcserver_mapNATList($rawNat),
+                'msg'             => $res['msg'] ?? '',
+                'nat_limit'       => $nat_limit,
+                'current_count'   => $current_count,
                 'remaining_count' => max(0, $nat_limit - $current_count),
-                'udp_enabled' => false, // UDP已禁用
-                'nat_enabled' => true,
+                'udp_enabled'     => false, // Go 版由爱快统一下发 TCP+UDP，界面按 TCP 展示
+                'nat_enabled'     => true,
             ],
         ];
     }
 
-    if ($key == 'ipv4_acl') {
-        // 使用正确的API端点获取IPv4列表
-        $hs_name = $params['configoptions']['host_name'] ?? 'default';
-        $vm_uuid = $params['domain'];
-        
-        $requestData = [
-            'url'  => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid . '?_t=' . time(),
-            'type' => 'application/x-www-form-urlencoded',
-            'data' => [],
-        ];
-        $res = idcserver_Curl($params, $requestData, 'GET');
+    if ($key === 'ipv4_acl') {
+        $res = idcserver_publicIPList($params);
+        $list = idcserver_mapIPv4List($res['data'] ?? []);
 
-        $ipv4_limit = intval($params['configoptions']['ipv4_limit'] ?? 1);
-        $current_count = idcserver_getIPv4BindingCount($params);
+        $ipv4_limit    = intval($params['configoptions']['ipv4_limit'] ?? 1);
+        $current_count = count($list);
 
         return [
             'template' => 'templates/ipv4.html',
             'vars'     => [
-                'list' => $res['data'] ?? [],
-                'msg'  => $res['msg'] ?? '',
-                'ipv4_limit' => $ipv4_limit,
-                'current_count' => $current_count,
-                'remaining_count' => max(0, $ipv4_limit - $current_count),
-                'container_name' => $params['domain'],
-                'ipv4_enabled' => true,
-                'ipv4_allow_delete' => true, // 默认允许删除
+                'list'              => $list,
+                'msg'               => $res['msg'] ?? '',
+                'ipv4_limit'        => $ipv4_limit,
+                'current_count'     => $current_count,
+                'remaining_count'   => max(0, $ipv4_limit - $current_count),
+                'container_name'    => idcserver_vmUuid($params),
+                'ipv4_enabled'      => true,
+                'ipv4_allow_delete' => true,
             ],
         ];
     }
 
-    if ($key == 'ipv6_acl') {
-        // 使用正确的API端点获取IPv6列表
-        $hs_name = $params['configoptions']['host_name'] ?? 'default';
-        $vm_uuid = $params['domain'];
-        
-        $requestData = [
-            'url'  => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid . '?_t=' . time(),
+    if ($key === 'ipv6_acl') {
+        $hs_name = idcserver_hostName($params);
+        $vm_uuid = idcserver_vmUuid($params);
+
+        $res = idcserver_Curl($params, [
+            'url'  => '/api/client/ipaddr/detail/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
             'type' => 'application/x-www-form-urlencoded',
             'data' => [],
-        ];
-        $res = idcserver_Curl($params, $requestData, 'GET');
+        ], 'GET');
 
-        $ipv6_limit = intval($params['configoptions']['ipv6_limit'] ?? 1);
-        $current_count = idcserver_getIPv6BindingCount($params);
+        $list = idcserver_mapIPv6List($res['data'] ?? []);
+        $ipv6_limit    = intval($params['configoptions']['ipv6_limit'] ?? 1);
+        $current_count = count($list);
 
         return [
             'template' => 'templates/ipv6.html',
             'vars'     => [
-                'list' => $res['data'] ?? [],
-                'msg'  => $res['msg'] ?? '',
-                'ipv6_limit' => $ipv6_limit,
-                'current_count' => $current_count,
-                'remaining_count' => max(0, $ipv6_limit - $current_count),
-                'container_name' => $params['domain'],
-                'ipv6_enabled' => true,
-                'ipv6_allow_delete' => true, // 默认允许删除
+                'list'              => $list,
+                'msg'               => $res['msg'] ?? '',
+                'ipv6_limit'        => $ipv6_limit,
+                'current_count'     => $current_count,
+                'remaining_count'   => max(0, $ipv6_limit - $current_count),
+                'container_name'    => idcserver_vmUuid($params),
+                'ipv6_enabled'      => true,
+                'ipv6_allow_delete' => true,
             ],
         ];
     }
-    
-    if ($key == 'proxy_acl') {
+
+    if ($key === 'proxy_acl') {
         $proxy_enabled = ($params['configoptions']['proxy_enabled'] ?? 'false') === 'true';
-        
-        // 使用正确的API端点获取反向代理列表
-        $hs_name = $params['configoptions']['host_name'] ?? 'default';
-        $vm_uuid = $params['domain'];
-        
-        $requestData = [
-            'url'  => '/api/client/proxys/detail/' . $hs_name . '/' . $vm_uuid . '?_t=' . time(),
+
+        $hs_name = idcserver_hostName($params);
+        $vm_uuid = idcserver_vmUuid($params);
+
+        $res = idcserver_Curl($params, [
+            'url'  => '/api/client/proxys/detail/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
             'type' => 'application/x-www-form-urlencoded',
             'data' => [],
-        ];
-        
-        $res = idcserver_Curl($params, $requestData, 'GET');
-        
-        $proxy_limit = intval($params['configoptions']['proxy_limit'] ?? 1);
-        $current_count = is_array($res['data']) ? count($res['data']) : 0;
-        
+        ], 'GET');
+
+        $list = idcserver_mapProxyList($res['data'] ?? []);
+        $proxy_limit   = intval($params['configoptions']['proxy_limit'] ?? 1);
+        $current_count = count($list);
+
         return [
             'template' => 'templates/proxy.html',
             'vars'     => [
-                'list' => $res['data'] ?? [],
-                'msg'  => $res['msg'] ?? '',
-                'proxy_limit' => $proxy_limit,
-                'current_count' => $current_count,
+                'list'            => $list,
+                'msg'             => $res['msg'] ?? '',
+                'proxy_limit'     => $proxy_limit,
+                'current_count'   => $current_count,
                 'remaining_count' => max(0, $proxy_limit - $current_count),
-                'container_name' => $params['domain'],
-                'proxy_enabled' => $proxy_enabled,
+                'container_name'  => idcserver_vmUuid($params),
+                'proxy_enabled'   => $proxy_enabled,
             ],
         ];
     }
 }
 
-function idcserver_getContainerIPs($params, $hostname) {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $hostname;
-    $network_mode = $params['configoptions']['network_mode'] ?? 'mode1';
-    $server_ipv4 = $params['server_ip'];
-    $server_ipv6 = $params['server_ipv6'] ?? '';
-    
-    $dedicatedip = '';
-    $assignedips = '';
-    
-    // 尝试从虚拟机配置中获取IP地址（对齐Python的API端点）
-    try {
-        $data = [
-            'url'  => '/api/client/detail/' . $hs_name . '/' . $vm_uuid,
-            'type' => 'application/x-www-form-urlencoded',
-            'data' => [],
-        ];
-        $res = idcserver_Curl($params, $data, 'GET');
-        
-        if (isset($res['code']) && $res['code'] == 200 && isset($res['data']['config'])) {
-            $vm_config = $res['data']['config'];
-            
-            // 从nic_all中获取IP地址（对齐Python的NCConfig结构）
-            if (isset($vm_config['nic_all']) && is_array($vm_config['nic_all'])) {
-                $ipv4_addresses = [];
-                $ipv6_addresses = [];
-                
-                foreach ($vm_config['nic_all'] as $nic_name => $nic_config) {
-                    if (isset($nic_config['ip4_addr']) && !empty($nic_config['ip4_addr'])) {
-                        $ipv4_addresses[] = $nic_config['ip4_addr'];
-                    }
-                    if (isset($nic_config['ip6_addr']) && !empty($nic_config['ip6_addr'])) {
-                        $ipv6_addresses[] = $nic_config['ip6_addr'];
-                    }
+function idcserver_fetchDetail($params)
+{
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    return idcserver_Curl($params, [
+        'url'  => '/api/client/detail/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
+        'type' => 'application/x-www-form-urlencoded',
+        'data' => [],
+    ], 'GET');
+}
+
+// 公网 IPv4（Go 版 /api/hosts/:hs/vms/:vm/public_ips，1:1 NAT 绑定）
+function idcserver_publicIPList($params)
+{
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    return idcserver_Curl($params, [
+        'url'  => '/api/hosts/' . idcserver_path($hs_name) . '/vms/' . idcserver_path($vm_uuid) . '/public_ips',
+        'type' => 'application/x-www-form-urlencoded',
+        'data' => [],
+    ], 'GET');
+}
+
+function idcserver_collectIPs($params)
+{
+    $publicV4  = [];
+    $privateV4 = [];
+    $publicV6  = [];
+    $privateV6 = [];
+
+    // 公网 IPv4（1:1 NAT 绑定）优先
+    $publicRes = idcserver_publicIPList($params);
+    if (isset($publicRes['code']) && $publicRes['code'] == 200 && is_array($publicRes['data'] ?? null)) {
+        foreach ($publicRes['data'] as $binding) {
+            $addr = trim((string)($binding['public_addr'] ?? ''));
+            if ($addr !== '') $publicV4[] = $addr;
+        }
+    }
+
+    $detail = idcserver_fetchDetail($params);
+    if (isset($detail['code']) && $detail['code'] == 200 && isset($detail['data']['config']['nic_all'])
+        && is_array($detail['data']['config']['nic_all'])) {
+        foreach ($detail['data']['config']['nic_all'] as $nic) {
+            $type  = strtolower((string)($nic['nic_type'] ?? 'nat'));
+            $addr4 = trim((string)($nic['ip4_addr'] ?? ''));
+            $addr6 = trim((string)($nic['ip6_addr'] ?? ''));
+
+            if ($addr4 !== '') {
+                if ($type === 'pub') {
+                    $publicV4[] = $addr4;
+                } else {
+                    $privateV4[] = $addr4;
+                }
+            }
+            if ($addr6 !== '') {
+                if ($type === 'pub') {
+                    $publicV6[] = $addr6;
+                } else {
+                    $privateV6[] = $addr6;
                 }
             }
         }
-    } catch (Exception $e) {
-        idcserver_debug('获取虚拟机IP失败', ['error' => $e->getMessage()]);
     }
-    
-    switch ($network_mode) {
-        case 'mode1':
-            $dedicatedip = $server_ipv4;
-            $assignedips = '';
-            break;
-        case 'mode2':
-            $dedicatedip = $server_ipv6;
-            $assignedips = '';
-            break;
-        case 'mode3':
-            $dedicatedip = $server_ipv4;
-            $assignedips = $server_ipv6;
-            break;
-        case 'mode4':
-            $dedicatedip = $server_ipv4;
-            $ipv6_list = idcserver_getIndependentIPv6List($params);
-            $assignedips = !empty($ipv6_list) ? $ipv6_list[0] : '';
-            break;
-        case 'mode5':
-            $ipv4_list = idcserver_getIndependentIPv4List($params);
-            $dedicatedip = !empty($ipv4_list) ? $ipv4_list[0] : '';
-            $assignedips = '';
-            break;
-        case 'mode6':
-            $ipv6_list = idcserver_getIndependentIPv6List($params);
-            $dedicatedip = !empty($ipv6_list) ? $ipv6_list[0] : '';
-            $assignedips = '';
-            break;
-        case 'mode7':
-            $ipv4_list = idcserver_getIndependentIPv4List($params);
-            $ipv6_list = idcserver_getIndependentIPv6List($params);
-            $dedicatedip = !empty($ipv4_list) ? $ipv4_list[0] : '';
-            $assignedips = !empty($ipv6_list) ? $ipv6_list[0] : '';
-            break;
+
+    $publicV4  = array_values(array_unique($publicV4));
+    $privateV4 = array_values(array_unique($privateV4));
+    $publicV6  = array_values(array_unique($publicV6));
+    $privateV6 = array_values(array_unique($privateV6));
+
+    return [
+        'public_v4'  => $publicV4,
+        'private_v4' => $privateV4,
+        'public_v6'  => $publicV6,
+        'private_v6' => $privateV6,
+        'ipv4'       => array_values(array_unique(array_merge($publicV4, $privateV4))),
+        'ipv6'       => array_values(array_unique(array_merge($publicV6, $privateV6))),
+    ];
+}
+
+function idcserver_getContainerIPs($params, $hostname)
+{
+    if (trim((string)$hostname) !== '') {
+        $params['domain'] = trim((string)$hostname);
     }
-    
+    $ips = idcserver_collectIPs($params);
+
+    // 主 IP：公网 IPv4 → 公网 IPv6 → 节点 IP（NAT 场景）→ 内网地址
+    $dedicatedip = '';
+    if (!empty($ips['public_v4'])) {
+        $dedicatedip = $ips['public_v4'][0];
+    } elseif (!empty($ips['public_v6'])) {
+        $dedicatedip = $ips['public_v6'][0];
+    } elseif (!empty($params['server_ip'] ?? '')) {
+        $dedicatedip = trim((string)$params['server_ip']);
+    } elseif (!empty($ips['private_v4'])) {
+        $dedicatedip = $ips['private_v4'][0];
+    } elseif (!empty($ips['private_v6'])) {
+        $dedicatedip = $ips['private_v6'][0];
+    }
+
+    // 附加 IP：其余公网地址（不把内网地址暴露给客户）
+    $assigned = [];
+    foreach (array_merge($ips['public_v4'], $ips['public_v6']) as $addr) {
+        if ($addr !== $dedicatedip) $assigned[] = $addr;
+    }
+
     return [
         'dedicatedip' => $dedicatedip,
-        'assignedips' => $assignedips,
+        'assignedips' => implode("\n", array_values(array_unique($assigned))),
+        'ipv4'        => $ips['ipv4'],
+        'ipv6'        => $ips['ipv6'],
     ];
+}
+
+function idcserver_primaryIPv4($params, $detail = null)
+{
+    if ($detail === null) {
+        $detail = idcserver_fetchDetail($params);
+    }
+    if (!isset($detail['code']) || $detail['code'] != 200) {
+        return '';
+    }
+    $nicAll = $detail['data']['config']['nic_all'] ?? [];
+    if (!is_array($nicAll)) {
+        return '';
+    }
+    foreach ($nicAll as $nic) {
+        $addr = trim((string)($nic['ip4_addr'] ?? ''));
+        if ($addr !== '') {
+            return $addr;
+        }
+    }
+    return '';
 }
 
 function idcserver_getIndependentIPv4List($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid,
-        'type' => 'application/x-www-form-urlencoded',
-        'data' => [],
-    ];
-
-    $res = idcserver_Curl($params, $data, 'GET');
-
-    if (isset($res['code']) && $res['code'] == 200 && isset($res['data']) && is_array($res['data'])) {
-        $ipv4_addresses = [];
+    $res = idcserver_publicIPList($params);
+    $result = [];
+    if (isset($res['code']) && $res['code'] == 200 && is_array($res['data'] ?? null)) {
         foreach ($res['data'] as $item) {
-            if (isset($item['public_ipv4'])) {
-                $ipv4_addresses[] = $item['public_ipv4'];
-            }
+            $addr = trim((string)($item['public_addr'] ?? ''));
+            if ($addr !== '') $result[] = $addr;
         }
-        return $ipv4_addresses;
     }
-
-    return [];
+    return $result;
 }
 
 function idcserver_getIndependentIPv6List($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid,
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/ipaddr/detail/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
+    ], 'GET');
 
-    $res = idcserver_Curl($params, $data, 'GET');
-
-    if (isset($res['code']) && $res['code'] == 200 && isset($res['data']) && is_array($res['data'])) {
-        $ipv6_addresses = [];
-        foreach ($res['data'] as $item) {
-            if (isset($item['public_ipv6'])) {
-                $ipv6_addresses[] = $item['public_ipv6'];
+    $result = [];
+    if (isset($res['code']) && $res['code'] == 200 && is_array($res['data'] ?? null)) {
+        foreach ($res['data'] as $nic) {
+            $addr = trim((string)($nic['ip6_addr'] ?? ''));
+            if ($addr !== '' && strtolower((string)($nic['nic_type'] ?? 'nat')) === 'pub') {
+                $result[] = $addr;
             }
         }
-        return $ipv6_addresses;
+    }
+    return $result;
+}
+
+function idcserver_formatMB($mb)
+{
+    $mb = (float)$mb;
+    if ($mb >= 1024 * 1024) {
+        return round($mb / 1024 / 1024, 2) . ' TB';
+    }
+    if ($mb >= 1024) {
+        return round($mb / 1024, 2) . ' GB';
+    }
+    return round($mb, 0) . ' MB';
+}
+
+function idcserver_percent($used, $total)
+{
+    $total = (float)$total;
+    if ($total <= 0) {
+        return 0;
+    }
+    return round(((float)$used / $total) * 100, 1);
+}
+
+// NAT 列表映射：Go 只存单端口规则，这里把连续端口合并成模板支持的范围展示
+function idcserver_mapNATList($raw)
+{
+    if (!is_array($raw)) {
+        return [];
     }
 
-    return [];
+    $rules = [];
+    foreach ($raw as $index => $rule) {
+        $wan = (int)($rule['wan_port'] ?? 0);
+        $lan = (int)($rule['lan_port'] ?? 0);
+        if ($wan <= 0 || $lan <= 0) {
+            continue;
+        }
+        $rules[] = [
+            'wan'   => $wan,
+            'lan'   => $lan,
+            'tips'  => (string)($rule['nat_tips'] ?? ''),
+            'index' => $index,
+        ];
+    }
+
+    usort($rules, function ($a, $b) {
+        if ($a['wan'] === $b['wan']) {
+            return $a['lan'] - $b['lan'];
+        }
+        return $a['wan'] - $b['wan'];
+    });
+
+    $groups = [];
+    $current = null;
+    foreach ($rules as $rule) {
+        if ($current !== null
+            && $rule['wan'] === $current['wan_end'] + 1
+            && $rule['lan'] === $current['lan_end'] + 1
+            && $rule['tips'] === $current['tips']) {
+            $current['wan_end'] = $rule['wan'];
+            $current['lan_end'] = $rule['lan'];
+            $current['indexes'][] = $rule['index'];
+            continue;
+        }
+        if ($current !== null) {
+            $groups[] = $current;
+        }
+        $current = [
+            'wan_start' => $rule['wan'],
+            'wan_end'   => $rule['wan'],
+            'lan_start' => $rule['lan'],
+            'lan_end'   => $rule['lan'],
+            'tips'      => $rule['tips'],
+            'indexes'   => [$rule['index']],
+        ];
+    }
+    if ($current !== null) {
+        $groups[] = $current;
+    }
+
+    $list = [];
+    foreach ($groups as $group) {
+        $isRange = $group['wan_end'] > $group['wan_start'];
+        $list[] = [
+            'external_port'      => $group['wan_start'],
+            'internal_port'      => $group['lan_start'],
+            'external_port_end'  => $isRange ? $group['wan_end'] : 0,
+            'internal_port_end'  => $isRange ? $group['lan_end'] : 0,
+            'protocol'           => 'tcp',
+            'status'             => 'active',
+            'description'        => $group['tips'],
+            'rule_index'         => $group['indexes'][0],
+            'rule_indexes'       => $group['indexes'],
+        ];
+    }
+
+    return $list;
+}
+
+// Go 版公网 IPv4 绑定（PublicIPBinding）→ IPv4 页面字段
+function idcserver_mapIPv4List($raw)
+{
+    if (!is_array($raw)) {
+        return [];
+    }
+
+    $list = [];
+    foreach ($raw as $item) {
+        $addr = trim((string)($item['public_addr'] ?? ''));
+        if ($addr === '') {
+            continue;
+        }
+        $list[] = [
+            'public_ipv4' => $addr,
+            'public_addr' => $addr,
+            'lan_addr'    => (string)($item['lan_addr'] ?? ''),
+            'mac_addr'    => (string)($item['mac_addr'] ?? ''),
+            'status'      => 'active',
+            'description' => (string)($item['comment'] ?? ''),
+            'created_at'  => (string)($item['created_at'] ?? ''),
+        ];
+    }
+
+    return $list;
+}
+
+// Go 版独立 IPv6：nic_type=pub 的额外网卡
+function idcserver_mapIPv6List($raw)
+{
+    if (!is_array($raw)) {
+        return [];
+    }
+
+    $list = [];
+    foreach ($raw as $nicName => $nic) {
+        if (!is_array($nic)) {
+            continue;
+        }
+        $addr = trim((string)($nic['ip6_addr'] ?? ''));
+        if ($addr === '') {
+            continue;
+        }
+        if (strtolower((string)($nic['nic_type'] ?? 'nat')) !== 'pub') {
+            continue;
+        }
+        $list[] = [
+            'public_ipv6' => $addr,
+            'nic_name'    => (string)$nicName,
+            'nic_index'   => (string)$nicName,
+            'mac_addr'    => (string)($nic['mac_addr'] ?? ''),
+            'status'      => 'active',
+            'description' => (string)($nic['nic_tips'] ?? ''),
+        ];
+    }
+
+    return $list;
+}
+
+// Go 版反向代理 → 页面字段（模板按 container_port 展示后端端口）
+function idcserver_mapProxyList($raw)
+{
+    if (!is_array($raw)) {
+        return [];
+    }
+
+    $list = [];
+    foreach ($raw as $index => $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $list[] = [
+            'domain'         => (string)($item['domain'] ?? $item['web_addr'] ?? ''),
+            'container_port' => (int)($item['backend_port'] ?? $item['lan_port'] ?? 80),
+            'backend_ip'     => (string)($item['backend_ip'] ?? $item['lan_addr'] ?? ''),
+            'ssl_enabled'    => !empty($item['ssl_enabled']) || !empty($item['is_https']),
+            'ssl_type'       => 'none',
+            'status'         => 'active',
+            'description'    => (string)($item['description'] ?? $item['web_tips'] ?? ''),
+            'proxy_index'    => (int)($item['proxy_index'] ?? $index),
+            'proxy_id'       => (int)($item['proxy_index'] ?? $index),
+        ];
+    }
+
+    return $list;
 }
 
 // 允许客户端调用的函数列表
 function idcserver_AllowFunction()
 {
     return [
-        'client' => ['natadd', 'natdel', 'natlist', 'natcheck', 'ipv4add', 'ipv4del', 'ipv4list', 'ipv6add', 'ipv6del', 'ipv6list', 'proxyadd', 'proxydel', 'proxylist', 'proxycheck', 'openidc_manage', 'on', 'off', 'reboot', 'suspend', 'unsuspend', 'vnc'],
+        'client' => ['natadd', 'natdel', 'natlist', 'natcheck', 'ipv4add', 'ipv4del', 'ipv4list', 'ipv6add', 'ipv6del', 'ipv6list', 'proxyadd', 'proxyedit', 'proxydel', 'proxylist', 'proxycheck', 'openidc_manage', 'on', 'off', 'reboot', 'suspend', 'unsuspend', 'vnc'],
     ];
 }
 
@@ -672,36 +1108,50 @@ function idcserver_FraudCheck($params)
 // 获取临时凭据（内部函数，供 ClientAreaOutput 调用）
 function idcserver_getTempToken($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
-    if (empty($vm_uuid)) {
+    if ($vm_uuid === '') {
         return ['code' => 400, 'msg' => '容器域名未设置'];
     }
 
-    $data = [
-        'url'  => '/api/client/temptoken/' . $hs_name . '/' . $vm_uuid,
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/temptoken/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
-
-    $res = idcserver_Curl($params, $data, 'GET');
+    ], 'GET');
 
     if ($res === null) {
         return ['code' => 500, 'msg' => '连接QuickIDC服务器失败'];
     }
 
-    if (isset($res['code']) && $res['code'] == 200 && isset($res['data']['temp_token'])) {
-        // 构建跳转URL：https://<server>:<port>/api/client/templogin?token=<temp_token>
-        $protocol = (!empty($params['server_secure']) && $params['server_secure'] == 'on') ? 'https' : 'http';
-        $jump_url = $protocol . '://' . $params['server_ip'] . ':' . $params['port'] . '/api/client/templogin?token=' . $res['data']['temp_token'];
+    if (isset($res['code']) && $res['code'] == 200) {
+        $data = is_array($res['data'] ?? null) ? $res['data'] : [];
+        // Go 版同时返回 temp_token（Python 兼容）与 token（历史字段）
+        $tempToken = (string)($data['temp_token'] ?? $data['token'] ?? '');
+        if ($tempToken === '') {
+            return ['code' => 500, 'msg' => $res['msg'] ?? '服务器未返回临时凭据'];
+        }
+
+        $jumpUrl = (string)($data['jump_url'] ?? $data['login_url'] ?? '');
+        if ($jumpUrl === '') {
+            $jumpUrl = '/api/client/templogin?token=' . urlencode($tempToken);
+        }
+        if (!preg_match('#^https?://#i', $jumpUrl)) {
+            $baseUrl = idcserver_buildBaseUrl($params);
+            if ($baseUrl === '') {
+                return ['code' => 500, 'msg' => '服务器地址未配置'];
+            }
+            $jumpUrl = $baseUrl . '/' . ltrim($jumpUrl, '/');
+        }
+
         return [
-            'code'     => 200,
-            'msg'      => '临时凭据生成成功',
-            'data'     => [
-                'temp_token' => $res['data']['temp_token'],
-                'expire'     => $res['data']['expire'],
-                'jump_url'   => $jump_url,
+            'code' => 200,
+            'msg'  => '临时凭据生成成功',
+            'data' => [
+                'temp_token' => $tempToken,
+                'expire'     => $data['expire'] ?? ($data['expire_in'] ?? 0),
+                'jump_url'   => $jumpUrl,
             ],
         ];
     }
@@ -719,129 +1169,256 @@ function idcserver_openidc_manage($params)
 }
 
 // 创建虚拟机
+function idcserver_generateVmUuid()
+{
+    try {
+        return 'vm-' . bin2hex(random_bytes(8));
+    } catch (Exception $e) {
+        return 'vm-' . uniqid();
+    }
+}
+
+function idcserver_generatePassword($length = 16)
+{
+    if (function_exists('randStr')) {
+        try {
+            $value = randStr($length);
+            if (is_string($value) && $value !== '') {
+                return $value;
+            }
+        } catch (Exception $e) {
+            // 回落到本地生成
+        }
+    }
+
+    $chars = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#%^&*';
+    $max   = strlen($chars) - 1;
+    $value = '';
+    for ($i = 0; $i < $length; $i++) {
+        try {
+            $index = random_int(0, $max);
+        } catch (Exception $e) {
+            $index = mt_rand(0, $max);
+        }
+        $value .= $chars[$index];
+    }
+    return $value;
+}
+
+// 等待异步任务结束；超时返回 timeout（不视为失败）
+function idcserver_waitTask($params, $taskId, $timeout = 30)
+{
+    if ($taskId === '') {
+        return null;
+    }
+
+    $deadline = time() + $timeout;
+    while (time() < $deadline) {
+        $res = idcserver_Curl($params, [
+            'url'  => '/api/tasks/' . idcserver_path($taskId),
+            'type' => 'application/x-www-form-urlencoded',
+            'data' => [],
+        ], 'GET');
+
+        if (isset($res['code']) && $res['code'] == 200 && is_array($res['data'] ?? null)) {
+            $task   = $res['data'];
+            $status = (string)($task['status'] ?? '');
+            if ($status === 'completed') {
+                return ['status' => 'completed', 'msg' => (string)($task['message'] ?? '')];
+            }
+            if (in_array($status, ['failed', 'stopped', 'cancelled'], true)) {
+                $msg = (string)($task['error_message'] ?? $task['error'] ?? $task['message'] ?? '任务执行失败');
+                return ['status' => $status, 'msg' => $msg];
+            }
+        }
+
+        usleep(1500000);
+    }
+
+    return ['status' => 'timeout', 'msg' => '任务仍在执行'];
+}
+
+// 轮询详情，直到虚拟机在 Go 主控中可见（创建任务是异步的）
+function idcserver_waitVMDetail($params, $timeout = 15)
+{
+    $deadline = time() + $timeout;
+    $last = null;
+    while (time() < $deadline) {
+        $last = idcserver_fetchDetail($params);
+        if (isset($last['code']) && $last['code'] == 200) {
+            return $last;
+        }
+        usleep(1200000);
+    }
+    return $last;
+}
+
 function idcserver_CreateAccount($params)
 {
-    idcserver_debug('开始创建虚拟机', ['domain' => $params['domain']]);
+    idcserver_debug('开始创建虚拟机', ['domain' => $params['domain'] ?? null]);
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain']; // 使用domain作为虚拟机UUID
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+    $generatedUuid = false;
+    if ($vm_uuid === '' || strlen($vm_uuid) > 128 || !preg_match('/^[A-Za-z0-9._-]+$/', $vm_uuid)) {
+        // 魔方财务的 domain 可能为空或包含 Go 主控不接受的字符
+        $vm_uuid = idcserver_generateVmUuid();
+        $generatedUuid = true;
+    }
+    // 本次调用内统一使用实际 vm_uuid（后续 IP 查询、数据库写回都依赖它）
+    $params['domain'] = $vm_uuid;
 
-    // 生成随机端口和密码
-    $vc_port = rand(10000, 59999);
-    $vc_pass = $params['password'] ?? randStr(16);
+    // 生成 UUID 时先落库，避免创建成功但后续写库失败导致重试再建一台
+    if ($generatedUuid && class_exists('think\Db') && !empty($params['hostid'])) {
+        try {
+            Db::name('host')->where('id', $params['hostid'])->update(['domain' => $vm_uuid]);
+        } catch (\Exception $e) {
+            idcserver_debug('预写虚拟机标识失败', ['error' => $e->getMessage()]);
+        }
+    }
 
-    // 内存/硬盘/带宽/流量均为纯数字MB/Mbps，直接读取
+    $vc_port = mt_rand(10000, 59999);
+    $vc_pass = trim((string)($params['password'] ?? ''));
+    if ($vc_pass === '') {
+        $vc_pass = idcserver_generatePassword(16);
+    }
+
+    // 内存/硬盘/带宽/流量均为纯数字 MB / Mbps
     $mem_num = (int)($params['configoptions']['memory'] ?? 1024);
     $hdd_num = (int)($params['configoptions']['disk'] ?? 8192);
     $speed_u = (int)($params['configoptions']['egress'] ?? 100);
     $speed_d = (int)($params['configoptions']['ingress'] ?? 100);
     $flu_num = (int)($params['configoptions']['traffic_limit'] ?? 102400);
 
-    // 解析CPU百分比（纯数字，0表示不限制）
-    $cpu_per = (int)str_replace('%', '', $params['configoptions']['cpu_allowance'] ?? '0');
-
     // 解析流量控制规则 flu_rst：格式 "天数,限速Mbps,上次重置时间戳"
-    $flu_rst_str = $params['configoptions']['flu_rst'] ?? '31,10,0';
+    $flu_rst_str   = $params['configoptions']['flu_rst'] ?? '31,10,0';
     $flu_rst_parts = array_map('intval', explode(',', $flu_rst_str));
     $flu_rst = [
         $flu_rst_parts[0] ?? 31,
         $flu_rst_parts[1] ?? 10,
-        $flu_rst_parts[2] > 0 ? $flu_rst_parts[2] : time(),
+        !empty($flu_rst_parts[2]) && $flu_rst_parts[2] > 0 ? $flu_rst_parts[2] : time(),
     ];
 
-    $vm_name = $vm_uuid;
-
-    // 构建虚拟机配置（完全对齐Python的VMConfig结构）
+    // 构建虚拟机配置（字段名与 Go 版 handleVMCreate 对齐）
     $vm_config = [
         'vm_uuid' => $vm_uuid,
-        'vm_name' => $vm_name,
+        'vm_name' => $vm_uuid,
         'os_name' => $params['configoptions']['image'] ?? 'debian12',
         'os_pass' => $vc_pass,
         'vc_port' => $vc_port,
         'vc_pass' => $vc_pass,
         // 资源配置
         'cpu_num' => (int)($params['configoptions']['cpus'] ?? 1),
-        'cpu_per' => $cpu_per,
-        'gpu_mem' => (int)($params['configoptions']['gpu_mem'] ?? 0),
+        'gpu_num' => (int)($params['configoptions']['gpu_mem'] ?? 0),
         'mem_num' => $mem_num,
         'hdd_num' => $hdd_num,
-        'hdd_iop' => (int)($params['configoptions']['disk_io_limit'] ?? 0),
         // 网络配置
         'speed_u' => $speed_u,
         'speed_d' => $speed_d,
         'flu_num' => $flu_num,
         'flu_rst' => $flu_rst,
+        // 配额（Go 版仅套餐模式生效，保留提交值便于主控扩展）
         'nat_num' => (int)($params['configoptions']['nat_limit'] ?? 5),
         'web_num' => (int)($params['configoptions']['proxy_limit'] ?? 1),
-        // 配额配置
         'bak_num' => (int)($params['configoptions']['bak_num'] ?? 1),
         'iso_num' => (int)($params['configoptions']['iso_num'] ?? 1),
         'pci_num' => count(array_filter(array_map('trim', explode(',', $params['configoptions']['pci_ids'] ?? '')))),
         'usb_num' => count(array_filter(array_map('trim', explode(',', $params['configoptions']['usb_ids'] ?? '')))),
         'dat_num' => (int)($params['configoptions']['dat_num'] ?? 1),
         'dat_all' => (int)($params['configoptions']['dat_all'] ?? 0),
-        // 附加配置（空数组/列表）
-        'nic_all' => [],
-        'hdd_all' => [],
-        'iso_all' => [],
-        'nat_all' => [],
-        'web_all' => [],
-        'backups' => [],
-        'own_all' => ['admin'],
-        'pci_all' => idcserver_parseDeviceIds($params['configoptions']['pci_ids'] ?? ''),
-        'usb_all' => idcserver_parseDeviceIds($params['configoptions']['usb_ids'] ?? ''),
-    ];
-
-    // 默认NAT网卡配置
-    $vm_config['nic_all'] = [
-        'eth0' => [
-            'nic_type' => 'nat',
-            'mac_addr' => generateRandomMac(),
-            'ip4_addr' => '',
-            'ip6_addr' => '',
+        // 默认 NAT 网卡：地址由主控的 IP 分配器自动补齐
+        'nic_all' => [
+            'eth0' => [
+                'nic_type' => 'nat',
+                'mac_addr' => generateRandomMac(),
+                'ip4_addr' => '',
+                'ip6_addr' => '',
+            ],
         ],
     ];
 
-    $data = [
-        'url'  => '/api/client/create/' . $hs_name,
+    $planName = trim((string)($params['configoptions']['plan_name'] ?? ''));
+    if ($planName !== '') {
+        // 套餐模式下主控会以套餐规格/配额为准
+        $vm_config['plan_name'] = $planName;
+    }
+
+    $res = idcserver_JSONCurl($params, [
+        'url'  => '/api/client/create/' . idcserver_path($hs_name),
         'type' => 'application/json',
         'data' => $vm_config,
-    ];
-
-    idcserver_debug('发送创建请求', $data);
-    $res = idcserver_JSONCurl($params, $data, 'POST');
+    ], 'POST');
     idcserver_debug('创建响应', $res);
 
-    if (isset($res['code']) && $res['code'] == 200) {
-        sleep(2);
-
-        // 构建IP信息
-        $ipInfo = idcserver_getContainerIPs($params, $params['domain']);
-        $dedicatedip = $ipInfo['dedicatedip'];
-        $assignedips = $ipInfo['assignedips'];
-
-        $update = [
-            'dedicatedip'  => $dedicatedip,
-            'assignedips'  => $assignedips,
-            'domainstatus' => 'Active',
-            'username'     => 'root',
-            'password'     => $vc_pass,
-        ];
-
-        // SSH端口使用VNC端口
-        $update['port'] = $vc_port;
-
-        try {
-            Db::name('host')->where('id', $params['hostid'])->update($update);
-            idcserver_debug('数据库更新成功', $update);
-        } catch (\Exception $e) {
-             return ['status' => 'error', 'msg' => ($res['msg'] ?? '创建成功，但同步数据到面板失败: ' . $e->getMessage())];
-        }
-
-        return ['status' => 'success', 'msg' => $res['msg'] ?? '虚拟机创建成功'];
-    } else {
+    if (!isset($res['code']) || !in_array((int)$res['code'], [200, 409], true)) {
         return ['status' => 'error', 'msg' => $res['msg'] ?? '创建失败'];
     }
+
+    $alreadyExists = (int)$res['code'] === 409;
+    if (!$alreadyExists) {
+        // Go 版创建是异步任务：先等任务结束，失败则明确返回失败
+        $taskId = (string)($res['data']['task_id'] ?? '');
+        if ($taskId !== '') {
+            $taskResult = idcserver_waitTask($params, $taskId, 10);
+            if ($taskResult !== null && !in_array($taskResult['status'], ['completed', 'timeout'], true)) {
+                return ['status' => 'error', 'msg' => '创建失败: ' . $taskResult['msg']];
+            }
+        }
+    } else {
+        // 重复下单/重试：主控已有同 UUID 实例，按成功处理并同步信息
+        idcserver_debug('虚拟机已存在，按成功处理', ['vm_uuid' => $vm_uuid]);
+    }
+
+    // 等待实例可查询（超时也继续写入已知信息，后续 Sync 会补齐 IP）
+    $detail = idcserver_waitVMDetail($params, 6);
+
+    $existingPassKnown = false;
+    $existingPortKnown = false;
+    if ($alreadyExists && isset($detail['data']['config']) && is_array($detail['data']['config'])) {
+        $existingPass = trim((string)($detail['data']['config']['os_pass'] ?? ''));
+        if ($existingPass !== '' && $existingPass !== '******') {
+            $vc_pass = $existingPass;
+            $existingPassKnown = true;
+        }
+        $existingPort = (string)($detail['data']['config']['vc_port'] ?? '');
+        if ($existingPort !== '') {
+            $vc_port = $existingPort;
+            $existingPortKnown = true;
+        }
+    }
+
+    $ipInfo = idcserver_getContainerIPs($params, $vm_uuid);
+
+    $update = [
+        'dedicatedip'  => $ipInfo['dedicatedip'],
+        'assignedips'  => $ipInfo['assignedips'],
+        'domainstatus' => 'Active',
+        'username'     => 'root',
+        'password'     => $vc_pass,
+        'port'         => $vc_port,
+    ];
+    if ($generatedUuid) {
+        $update['domain'] = $vm_uuid;
+    }
+    if ($alreadyExists && !$existingPassKnown) {
+        // 查不到现有系统密码时不要覆盖，避免把可用密码改成随机值
+        unset($update['password']);
+    }
+    if ($alreadyExists && !$existingPortKnown) {
+        unset($update['port']);
+    }
+
+    try {
+        Db::name('host')->where('id', $params['hostid'])->update($update);
+    } catch (\Exception $e) {
+        $prefix = $alreadyExists ? '虚拟机已存在' : '虚拟机已创建';
+        return ['status' => 'error', 'msg' => $prefix . '，但同步数据到面板失败: ' . $e->getMessage()];
+    }
+
+    return [
+        'status' => 'success',
+        'msg'    => $alreadyExists ? '虚拟机已存在，信息已同步' : ($res['msg'] ?? '虚拟机创建成功'),
+    ];
 }
 
 // 生成随机MAC地址
@@ -900,33 +1477,30 @@ function idcserver_parseBandwidth($bandwidth_str) {
 // 同步虚拟机信息
 function idcserver_Sync($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-
-    $data = [
-        'url'  => '/api/client/detail/' . $hs_name . '/' . $vm_uuid,
-        'type' => 'application/x-www-form-urlencoded',
-        'data' => [],
-    ];
-    $res = idcserver_Curl($params, $data, 'GET');
+    $vm_uuid = idcserver_vmUuid($params);
+    $res = idcserver_fetchDetail($params);
 
     if (isset($res['code']) && $res['code'] == 200) {
         if (class_exists('think\Db') && isset($params['hostid'])) {
             try {
-                $ipInfo = idcserver_getContainerIPs($params, $params['domain']);
-                
+                $ipInfo = idcserver_getContainerIPs($params, $vm_uuid);
+
                 $update_data = [
                     'dedicatedip' => $ipInfo['dedicatedip'],
                     'assignedips' => $ipInfo['assignedips'],
                 ];
 
-                // 从虚拟机配置中获取VNC端口
-                if (isset($res['data']['config']['vc_port']) && !empty($res['data']['config']['vc_port'])) {
-                    $update_data['port'] = $res['data']['config']['vc_port'];
+                // 从虚拟机配置中获取 VNC 端口
+                $vcPort = $res['data']['config']['vc_port'] ?? '';
+                if ($vcPort !== '' && $vcPort !== null) {
+                    $update_data['port'] = $vcPort;
+                }
+                if ($vm_uuid === '' || empty($params['domain'])) {
+                    $update_data['domain'] = $res['data']['uuid'] ?? $vm_uuid;
                 }
 
                 Db::name('host')->where('id', $params['hostid'])->update($update_data);
-            } catch (Exception $e) {
+            } catch (\Exception $e) {
                 idcserver_debug('同步数据库失败', ['error' => $e->getMessage()]);
             }
         }
@@ -939,31 +1513,59 @@ function idcserver_Sync($params)
 // 删除虚拟机
 function idcserver_TerminateAccount($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
-    $data = [
-        'url'  => '/api/client/delete/' . $hs_name . '/' . $vm_uuid,
+    if ($vm_uuid === '') {
+        return ['status' => 'error', 'msg' => '虚拟机标识缺失'];
+    }
+
+    // Go 版管理员删除他人虚拟机时必须携带 confirm_owner（主所有者）
+    $confirmOwner = '';
+    $detail = idcserver_fetchDetail($params);
+    if (isset($detail['code']) && $detail['code'] == 200) {
+        $ownAll = $detail['data']['config']['own_all'] ?? [];
+        if (is_array($ownAll)) {
+            $virtualUser = $hs_name . '-' . $vm_uuid;
+            $names = [];
+            foreach (array_keys($ownAll) as $name) {
+                $name = (string)$name;
+                if ($name === '' || $name === 'admin' || $name === $virtualUser) {
+                    continue;
+                }
+                $names[] = $name;
+            }
+            sort($names);
+            $confirmOwner = $names[0] ?? '';
+        }
+    }
+
+    $url = '/api/client/delete/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid);
+    if ($confirmOwner !== '') {
+        $url .= '?confirm_owner=' . urlencode($confirmOwner);
+    }
+
+    $res = idcserver_Curl($params, [
+        'url'  => $url,
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
-    $res = idcserver_Curl($params, $data, 'DELETE');
+    ], 'DELETE');
 
     return isset($res['code']) && $res['code'] == 200
         ? ['status' => 'success', 'msg' => $res['msg'] ?? '删除成功']
         : ['status' => 'error', 'msg' => $res['msg'] ?? '删除失败'];
 }
 
-// 启动虚拟机（对齐Python的API端点）
+// 启动虚拟机（Go 版 power 接口同时接受 S_START / start）
 function idcserver_On($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
     $data = [
-        'url'  => '/api/client/powers/' . $hs_name . '/' . $vm_uuid,
+        'url'  => '/api/client/powers/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => ['action' => 'S_START'], // 对齐Python的VMPowers操作
+        'data' => ['action' => 'S_START'],
     ];
     $res = idcserver_JSONCurl($params, $data, 'POST');
 
@@ -972,16 +1574,16 @@ function idcserver_On($params)
         : ['status' => 'error', 'msg' => $res['msg'] ?? '开机失败'];
 }
 
-// 关闭虚拟机（对齐Python的API端点）
+// 关闭虚拟机
 function idcserver_Off($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
     $data = [
-        'url'  => '/api/client/powers/' . $hs_name . '/' . $vm_uuid,
+        'url'  => '/api/client/powers/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => ['action' => 'H_CLOSE'], // 对齐Python的VMPowers操作
+        'data' => ['action' => 'H_CLOSE'],
     ];
     $res = idcserver_JSONCurl($params, $data, 'POST');
 
@@ -992,18 +1594,18 @@ function idcserver_Off($params)
     }
 }
 
-// 暂停虚拟机（对齐Python的API端点）
+// 暂停虚拟机
 function idcserver_SuspendAccount($params)
 {
-    idcserver_debug('开始暂停虚拟机', ['domain' => $params['domain']]);
+    idcserver_debug('开始暂停虚拟机', ['domain' => $params['domain'] ?? null]);
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
     $data = [
-        'url'  => '/api/client/powers/' . $hs_name . '/' . $vm_uuid,
+        'url'  => '/api/client/powers/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => ['action' => 'A_PAUSE'], // 对齐Python的VMPowers操作
+        'data' => ['action' => 'A_PAUSE'],
     ];
     $res = idcserver_JSONCurl($params, $data, 'POST');
 
@@ -1014,18 +1616,18 @@ function idcserver_SuspendAccount($params)
     }
 }
 
-// 恢复虚拟机（对齐Python的API端点）
+// 恢复虚拟机：Go 版用 A_WAKED 唤醒，而不是重新启动
 function idcserver_UnsuspendAccount($params)
 {
-    idcserver_debug('开始解除暂停虚拟机', ['domain' => $params['domain']]);
+    idcserver_debug('开始解除暂停虚拟机', ['domain' => $params['domain'] ?? null]);
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
     $data = [
-        'url'  => '/api/client/powers/' . $hs_name . '/' . $vm_uuid,
+        'url'  => '/api/client/powers/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => ['action' => 'S_START'], // 恢复就是启动
+        'data' => ['action' => 'A_WAKED'],
     ];
     $res = idcserver_JSONCurl($params, $data, 'POST');
 
@@ -1036,16 +1638,16 @@ function idcserver_UnsuspendAccount($params)
     }
 }
 
-// 重启虚拟机（对齐Python的API端点）
+// 重启虚拟机
 function idcserver_Reboot($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
     $data = [
-        'url'  => '/api/client/powers/' . $hs_name . '/' . $vm_uuid,
+        'url'  => '/api/client/powers/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => ['action' => 'S_RESET'], // 对齐Python的VMPowers操作
+        'data' => ['action' => 'S_RESET'],
     ];
     $res = idcserver_JSONCurl($params, $data, 'POST');
 
@@ -1057,162 +1659,202 @@ function idcserver_Reboot($params)
 }
 
 // 获取容器NAT规则数量（对齐Python的API端点）
-function idcserver_getNATRuleCount($params)
+function idcserver_rawNATList($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/natget/' . $hs_name . '/' . $vm_uuid,
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/natget/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
+    ], 'GET');
 
-    $res = idcserver_Curl($params, $data, 'GET');
-
-    if (isset($res['code']) && $res['code'] == 200 && isset($res['data']) && is_array($res['data'])) {
-        $rules = $res['data'];
-        
-        $counted = [];
-        
-        foreach ($rules as $rule) {
-            $external_port = $rule['external_port'] ?? $rule['dport'] ?? '';
-            $internal_port = $rule['internal_port'] ?? $rule['sport'] ?? '';
-            $external_port_end = $rule['external_port_end'] ?? $rule['dport_end'] ?? 0;
-            $internal_port_end = $rule['internal_port_end'] ?? $rule['sport_end'] ?? 0;
-            $protocol = strtolower($rule['protocol'] ?? $rule['dtype'] ?? '');
-            
-            $key = $external_port . '_' . $internal_port . '_' . $external_port_end . '_' . $internal_port_end;
-            
-            if (!isset($counted[$key])) {
-                $counted[$key] = [
-                    'external_port' => $external_port,
-                    'external_port_end' => $external_port_end,
-                    'protocols' => []
-                ];
-            }
-            
-            $counted[$key]['protocols'][] = $protocol;
-        }
-        
-        $totalCount = 0;
-        foreach ($counted as $item) {
-            if ($item['external_port_end'] > 0) {
-                $portCount = $item['external_port_end'] - $item['external_port'] + 1;
-                $totalCount += $portCount;
-            } else {
-                $totalCount += 1;
-            }
-        }
-        
-        return $totalCount;
+    if (isset($res['code']) && $res['code'] == 200 && is_array($res['data'] ?? null)) {
+        return $res['data'];
     }
-
-    return 0;
+    return null;
 }
 
-// 添加NAT端口转发（对齐Python的API端点和PortData结构）
+function idcserver_getNATRuleCount($params)
+{
+    $list = idcserver_rawNATList($params);
+    return $list === null ? 0 : count($list);
+}
+
+// 添加 NAT 端口转发（Go 版 PortData：wan_port / lan_port / lan_addr / nat_tips）
+// 模板支持端口段，这里拆成多条单端口规则逐条下发。
 function idcserver_natadd($params)
 {
     parse_str(file_get_contents("php://input"), $post);
 
-    $lan_port = intval($post['sport'] ?? 0); // 内网端口
-    $wan_port = intval($post['dport'] ?? 0); // 外网端口（0表示由后端自动分配）
-    $description = trim($post['description'] ?? '');
+    $lanStart = intval($post['sport'] ?? 0);
+    $lanEnd   = intval($post['sport_end'] ?? 0);
+    $wanStart = intval($post['dport'] ?? 0);
+    $wanEnd   = intval($post['dport_end'] ?? 0);
+    $portCount = intval($post['port_count'] ?? 1);
+    $description = trim((string)($post['description'] ?? ''));
+
+    if ($lanEnd < $lanStart) {
+        $lanEnd = $lanStart;
+    }
+    if ($portCount > 1 && $lanEnd === $lanStart) {
+        $lanEnd = $lanStart + $portCount - 1;
+    }
+    if ($wanStart > 0 && $wanEnd < $wanStart) {
+        $wanEnd = $wanStart;
+    }
+
+    if ($lanStart <= 0 || $lanStart > 65535 || $lanEnd > 65535) {
+        return ['status' => 'error', 'msg' => '内网端口超过范围'];
+    }
+    if ($wanStart > 0 && ($wanStart < 10000 || $wanEnd > 65535)) {
+        return ['status' => 'error', 'msg' => '外网端口范围为10000-65535'];
+    }
+
+    $count = $lanEnd - $lanStart + 1;
+    if ($wanStart > 0) {
+        $wanCount = $wanEnd - $wanStart + 1;
+        if ($wanCount !== $count) {
+            return ['status' => 'error', 'msg' => '外网端口数量与内网端口数量不一致'];
+        }
+        $count = max($count, $wanCount);
+    }
+
+    if ($count < 1 || $count > 50) {
+        return ['status' => 'error', 'msg' => '单次最多添加50个端口'];
+    }
 
     $nat_limit = intval($params['configoptions']['nat_limit'] ?? 5);
     $current_count = idcserver_getNATRuleCount($params);
-    
-    if ($lan_port <= 0 || $lan_port > 65535) {
-        return ['status' => 'error', 'msg' => '内网端口超过范围'];
-    }
-    
-    if ($current_count >= $nat_limit) {
-        return ['status' => 'error', 'msg' => "NAT规则数量已达到限制（{$nat_limit}条），无法添加更多规则"];
+    if ($current_count + $count > $nat_limit) {
+        $remaining = max(0, $nat_limit - $current_count);
+        return ['status' => 'error', 'msg' => "NAT规则配额不足（剩余 {$remaining} 条，本次需要 {$count} 条）"];
     }
 
-    // 构建PortData结构（对齐Python的PortData字段：lan_port/wan_port/lan_addr/nat_tips）
-    $port_data = [
-        'lan_port' => $lan_port,
-        'wan_port' => $wan_port, // 0时后端自动分配外网端口
-        'lan_addr' => '',        // 由后端自动填充
-        'nat_tips' => $description,
-    ];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+    $added = 0;
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    for ($i = 0; $i < $count; $i++) {
+        $portData = [
+            'lan_port' => $lanStart + $i,
+            'wan_port' => $wanStart > 0 ? $wanStart + $i : 0,
+            'lan_addr' => '',
+            'nat_tips' => $description,
+        ];
 
-    $data = [
-        'url'  => '/api/client/natadd/' . $hs_name . '/' . $vm_uuid,
-        'type' => 'application/json',
-        'data' => $port_data,
-    ];
+        $res = idcserver_JSONCurl($params, [
+            'url'  => '/api/client/natadd/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
+            'type' => 'application/json',
+            'data' => $portData,
+        ], 'POST');
 
-    $res = idcserver_JSONCurl($params, $data, 'POST');
-
-    if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'msg' => "NAT转发添加成功（{$protocol}）"];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? 'NAT转发添加失败'];
+        if (!isset($res['code']) || $res['code'] != 200) {
+            $msg = $res['msg'] ?? 'NAT转发添加失败';
+            if ($added > 0) {
+                $msg .= "（已成功添加 {$added} 条，剩余未添加）";
+            }
+            return ['status' => 'error', 'msg' => $msg];
+        }
+        $added++;
     }
+
+    return ['status' => 'success', 'msg' => "NAT转发添加成功（{$added}条）"];
 }
 
-// 删除NAT端口转发（对齐Python的API端点）
+// 删除 NAT 端口转发：优先按 rule_index，兼容模板按端口范围提交
 function idcserver_natdel($params)
 {
     parse_str(file_get_contents("php://input"), $post);
 
-    $rule_index = intval($post['rule_index'] ?? -1);
-    
-    if ($rule_index < 0) {
-        return ['status' => 'error', 'msg' => '缺少规则索引参数'];
-    }
+    $ruleIndex = intval($post['rule_index'] ?? -1);
+    $indexes = [];
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/natdel/' . $hs_name . '/' . $vm_uuid . '/' . $rule_index,
-        'type' => 'application/x-www-form-urlencoded',
-        'data' => '',
-    ];
-
-    $res = idcserver_Curl($params, $data, 'DELETE');
-
-    if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'msg' => $res['msg'] ?? 'NAT转发删除成功'];
+    if ($ruleIndex >= 0) {
+        $indexes = [$ruleIndex];
     } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? 'NAT转发删除失败'];
+        $wanStart = intval($post['dport'] ?? 0);
+        $wanEnd   = intval($post['dport_end'] ?? 0);
+        $lanStart = intval($post['sport'] ?? 0);
+        $lanEnd   = intval($post['sport_end'] ?? 0);
+        if ($wanEnd < $wanStart) $wanEnd = $wanStart;
+        if ($lanEnd < $lanStart) $lanEnd = $lanStart;
+
+        $rawList = idcserver_rawNATList($params);
+        if ($rawList === null) {
+            return ['status' => 'error', 'msg' => '获取NAT规则失败'];
+        }
+        foreach ($rawList as $index => $rule) {
+            $wan = (int)($rule['wan_port'] ?? 0);
+            $lan = (int)($rule['lan_port'] ?? 0);
+            if (($wanStart <= 0 || ($wan >= $wanStart && $wan <= $wanEnd))
+                && ($lanStart <= 0 || ($lan >= $lanStart && $lan <= $lanEnd))) {
+                $indexes[] = $index;
+            }
+        }
     }
+
+    if (empty($indexes)) {
+        return ['status' => 'error', 'msg' => '未找到匹配的NAT规则'];
+    }
+
+    // 从后往前删除，避免索引变化导致误删
+    rsort($indexes);
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+    $deleted = 0;
+    $lastError = '';
+
+    foreach ($indexes as $index) {
+        $res = idcserver_Curl($params, [
+            'url'  => '/api/client/natdel/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid) . '/' . intval($index),
+            'type' => 'application/x-www-form-urlencoded',
+            'data' => [],
+        ], 'DELETE');
+
+        if (isset($res['code']) && $res['code'] == 200) {
+            $deleted++;
+        } else {
+            $lastError = $res['msg'] ?? 'NAT转发删除失败';
+        }
+    }
+
+    if ($deleted === 0) {
+        return ['status' => 'error', 'msg' => $lastError !== '' ? $lastError : 'NAT转发删除失败'];
+    }
+
+    return [
+        'status' => 'success',
+        'msg'    => $lastError === '' ? "NAT转发删除成功（{$deleted}条）" : "已删除 {$deleted} 条，部分失败: {$lastError}",
+    ];
 }
 
 // 查询虚拟机运行状态（对齐Python的API端点）
 function idcserver_Status($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/status/' . $hs_name . '/' . $vm_uuid,
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/status/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
-    $res = idcserver_Curl($params, $data, 'GET');
+    ], 'GET');
 
     if (isset($res['code']) && $res['code'] == 200) {
         $result = ['status' => 'success'];
 
-        // 后端返回 data.power_status（VMPowers枚举名称）
+        // Go 版返回 data.power_status（VMPowers 枚举）
         $data = $res['data'] ?? [];
         $vmStatus = '';
         if (isset($data['power_status'])) {
             $vmStatus = $data['power_status'];
         } elseif (isset($data[0]['vm_status'])) {
-            // 兼容旧格式（列表）
             $vmStatus = $data[0]['vm_status'];
         }
 
-        switch (strtoupper($vmStatus)) {
+        switch (strtoupper((string)$vmStatus)) {
             case 'STARTED':
             case 'RUNNING':
                 $result['data']['status'] = 'on';
@@ -1222,6 +1864,18 @@ function idcserver_Status($params)
             case 'SHUTDOWN':
                 $result['data']['status'] = 'off';
                 $result['data']['des'] = '已关机';
+                break;
+            case 'ON_STOP':
+                $result['data']['status'] = 'off';
+                $result['data']['des'] = '关机中';
+                break;
+            case 'ON_SAVE':
+                $result['data']['status'] = 'suspend';
+                $result['data']['des'] = '暂停中';
+                break;
+            case 'ON_WAKE':
+                $result['data']['status'] = 'on';
+                $result['data']['des'] = '唤醒中';
                 break;
             case 'SUSPEND':
             case 'FROZEN':
@@ -1237,201 +1891,182 @@ function idcserver_Status($params)
         }
 
         return $result;
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? '获取状态失败'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? '获取状态失败'];
 }
 
 // 重置容器密码
 function idcserver_CrackPassword($params, $new_pass)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
-    $data = [
-        'url'  => '/api/client/password/' . $hs_name . '/' . $vm_uuid,
+    if (trim((string)$new_pass) === '') {
+        return ['status' => 'error', 'msg' => '新密码不能为空'];
+    }
+
+    $res = idcserver_JSONCurl($params, [
+        'url'  => '/api/client/password/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
         'data' => [
+            'type'     => 'os_password',
             'password' => $new_pass,
         ],
-    ];
-    $res = idcserver_JSONCurl($params, $data, 'POST');
+    ], 'POST');
 
     if (isset($res['code']) && $res['code'] == 200) {
         try {
             Db::name('host')->where('id', $params['hostid'])->update(['password' => $new_pass]);
         } catch (\Exception $e) {
-            return ['status' => 'error', 'msg' => ($res['msg'] ?? $res['message'] ?? '密码重置成功，但同步新密码到面板数据库失败: ' . $e->getMessage())];
+            return ['status' => 'error', 'msg' => '密码重置成功，但同步新密码到面板数据库失败: ' . $e->getMessage()];
         }
-        return ['status' => 'success', 'msg' => $res['msg'] ?? $res['message'] ?? '密码重置成功'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? $res['message'] ?? '密码重置失败'];
+        return ['status' => 'success', 'msg' => $res['msg'] ?? '密码重置成功'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? '密码重置失败'];
 }
 
 // 重装容器操作系统
+//
+// Go 版把重装拆成独立接口 POST /api/client/reinstall/:hs/:vm，
+// 且该接口不接受系统名/密码（直接使用虚拟机当前配置），因此需要：
+//   1) 镜像变化时先 PUT /api/client/update 更新 os_name；
+//   2) 有新密码时先 POST /api/client/password 更新 os_pass；
+//   3) 再提交重装任务。
 function idcserver_Reinstall($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    $reinstall_pass = $params['password'] ?? '';
-    $os_name = $params['configoptions']['image'] ?? ''; // 从产品配置中获取操作系统
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+    $reinstall_pass = trim((string)($params['password'] ?? ''));
+    $os_name = trim((string)($params['configoptions']['image'] ?? ''));
 
-    if (empty($os_name)) {
-        return ['status' => 'error', 'msg' => '操作系统参数错误'];
+    if ($vm_uuid === '') {
+        return ['status' => 'error', 'msg' => '虚拟机标识缺失'];
     }
 
-    // 构建重装配置（使用VMConfig格式）
-    $reinstall_config = [
-        'os_name' => $os_name,
-        'os_pass' => $reinstall_pass,
-    ];
+    $detail = idcserver_fetchDetail($params);
+    $currentOs = '';
+    if (isset($detail['code']) && $detail['code'] == 200) {
+        $currentOs = (string)($detail['data']['config']['os_name'] ?? '');
+    }
 
-    $data = [
-        'url'  => '/api/client/update/' . $hs_name . '/' . $vm_uuid,
+    if ($os_name !== '' && $currentOs !== '' && $os_name !== $currentOs) {
+        $updateRes = idcserver_JSONCurl($params, [
+            'url'  => '/api/client/update/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
+            'type' => 'application/json',
+            'data' => ['os_name' => $os_name],
+        ], 'PUT');
+
+        if (!isset($updateRes['code']) || $updateRes['code'] != 200) {
+            return ['status' => 'error', 'msg' => $updateRes['msg'] ?? '更新操作系统失败'];
+        }
+        $updateTask = (string)($updateRes['data']['task_id'] ?? '');
+        if ($updateTask !== '') {
+            $taskResult = idcserver_waitTask($params, $updateTask, 30);
+            if ($taskResult !== null && $taskResult['status'] === 'timeout') {
+                // 更新任务尚未结束就提交重装会与改配任务并发，先让调用方稍后重试
+                return ['status' => 'error', 'msg' => '操作系统更新任务仍在执行，请稍后重试'];
+            }
+            if ($taskResult !== null && !in_array($taskResult['status'], ['completed'], true)) {
+                return ['status' => 'error', 'msg' => '更新操作系统失败: ' . $taskResult['msg']];
+            }
+        }
+    }
+
+    if ($reinstall_pass !== '') {
+        $pwdRes = idcserver_JSONCurl($params, [
+            'url'  => '/api/client/password/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
+            'type' => 'application/json',
+            'data' => ['type' => 'os_password', 'password' => $reinstall_pass],
+        ], 'POST');
+        if (!isset($pwdRes['code']) || $pwdRes['code'] != 200) {
+            return ['status' => 'error', 'msg' => $pwdRes['msg'] ?? '设置重装密码失败'];
+        }
+    }
+
+    $res = idcserver_JSONCurl($params, [
+        'url'  => '/api/client/reinstall/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => $reinstall_config,
-    ];
-    
-    $res = idcserver_JSONCurl($params, $data, 'PUT');
+        'data' => [],
+    ], 'POST');
 
-    if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'msg' => $res['msg'] ?? $res['message'] ?? '重装成功'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? $res['message'] ?? '重装失败'];
+    if (!isset($res['code']) || $res['code'] != 200) {
+        return ['status' => 'error', 'msg' => $res['msg'] ?? '重装失败'];
     }
+
+    $taskId = (string)($res['data']['task_id'] ?? '');
+    if ($taskId !== '') {
+        $taskResult = idcserver_waitTask($params, $taskId, 10);
+        if ($taskResult !== null && !in_array($taskResult['status'], ['completed', 'timeout'], true)) {
+            return ['status' => 'error', 'msg' => '重装失败: ' . $taskResult['msg']];
+        }
+    }
+
+    return ['status' => 'success', 'msg' => $res['msg'] ?? '系统重装任务已提交'];
 }
 
-// 发送JSON格式的cURL请求
+// 发送 JSON 请求（写请求自动携带 CSRF）
 function idcserver_JSONCurl($params, $data = [], $request = 'POST')
 {
-    $curl = curl_init();
+    $request = strtoupper($request);
+    $path    = (string)($data['url'] ?? '');
 
-    $protocol = (!empty($params['server_secure']) && $params['server_secure'] == 'on') ? 'https' : 'http';
-    $url = $protocol . '://' . $params['server_ip'] . ':' . $params['port'] . $data['url'];
-
-    $curlOptions = [
-        CURLOPT_URL            => $url,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_ENCODING       => '',
-        CURLOPT_MAXREDIRS      => 10,
-        CURLOPT_TIMEOUT        => 30,
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
-        CURLOPT_CUSTOMREQUEST  => $request,
-        CURLOPT_POSTFIELDS     => json_encode($data['data']),
-        CURLOPT_HTTPHEADER     => [
-            'Authorization: Bearer ' . $params['accesshash'],
-            'Content-Type: application/json',
-        ],
-    ];
-
-    $curlOptions[CURLOPT_SSL_VERIFYPEER] = false;
-    $curlOptions[CURLOPT_SSL_VERIFYHOST] = false;
-    $curlOptions[CURLOPT_SSLVERSION] = CURL_SSLVERSION_TLSv1_2;
-
-    curl_setopt_array($curl, $curlOptions);
-
-    $response = curl_exec($curl);
-    $errno    = curl_errno($curl);
-
-    curl_close($curl);
-
-    if ($errno) {
-        return null;
+    $payload = null;
+    if (array_key_exists('data', $data) && $data['data'] !== null) {
+        $payload = json_encode($data['data']);
+    } elseif (in_array($request, ['POST', 'PUT'], true)) {
+        $payload = '{}';
     }
 
-    return json_decode($response, true);
+    return idcserver_http($params, $request, $path, $payload, 'application/json');
 }
 
-// 发送通用的cURL请求
+// 发送通用请求（GET 参数自动拼接，POST/PUT 兼容表单与 JSON）
 function idcserver_Curl($params, $data = [], $request = 'POST')
 {
-    $curl = curl_init();
+    $request     = strtoupper($request);
+    $path        = (string)($data['url'] ?? '');
+    $body        = $data['data'] ?? null;
+    $contentType = (string)($data['type'] ?? 'application/x-www-form-urlencoded');
 
-    $protocol = (!empty($params['server_secure']) && $params['server_secure'] == 'on') ? 'https' : 'http';
-    $url = $protocol . '://' . $params['server_ip'] . ':' . $params['port'] . $data['url'];
-
-    idcserver_debug('发送请求', [
-        'url' => $url,
-        'method' => $request
-    ]);
-
-    $postFields = ($request === 'POST' || $request === 'PUT') ? ($data['data'] ?? null) : null;
-    if ($request === 'GET' && !empty($data['data']) && is_array($data['data'])) {
-        $url .= (strpos($url, '?') === false ? '?' : '&') . http_build_query($data['data']);
-    } elseif ($request === 'GET' && !empty($data['data']) && is_string($data['data'])) {
-         $url .= (strpos($url, '?') === false ? '?' : '&') . $data['data'];
+    if ($request === 'GET') {
+        if (!empty($body)) {
+            if (is_array($body)) {
+                $path .= (strpos($path, '?') === false ? '?' : '&') . http_build_query($body);
+            } elseif (is_string($body)) {
+                $path .= (strpos($path, '?') === false ? '?' : '&') . $body;
+            }
+        }
+        return idcserver_http($params, 'GET', $path, null, $contentType);
     }
 
-    $curlOptions = [
-        CURLOPT_URL            => $url,
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_ENCODING       => '',
-        CURLOPT_MAXREDIRS      => 10,
-        CURLOPT_TIMEOUT        => 30,
-        CURLOPT_CONNECTTIMEOUT => 10,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_HTTP_VERSION   => CURL_HTTP_VERSION_1_1,
-        CURLOPT_CUSTOMREQUEST  => $request,
-        CURLOPT_HTTPHEADER     => [
-            'Authorization: Bearer ' . $params['accesshash'],
-            'Content-Type: ' . ($data['type'] ?? 'application/x-www-form-urlencoded'),
-        ],
-    ];
-
-    $curlOptions[CURLOPT_SSL_VERIFYPEER] = false;
-    $curlOptions[CURLOPT_SSL_VERIFYHOST] = false;
-    $curlOptions[CURLOPT_SSLVERSION] = CURL_SSLVERSION_TLSv1_2;
-
-    curl_setopt_array($curl, $curlOptions);
-
-    if ($postFields !== null) {
-        curl_setopt($curl, CURLOPT_POSTFIELDS, $postFields);
+    $payload = null;
+    if (is_array($body)) {
+        $payload = stripos($contentType, 'json') !== false ? json_encode($body) : http_build_query($body);
+    } elseif (is_string($body)) {
+        $payload = $body;
+    } elseif (in_array($request, ['POST', 'PUT'], true)) {
+        $payload = stripos($contentType, 'json') !== false ? '{}' : '';
     }
 
-    $response = curl_exec($curl);
-    $errno    = curl_errno($curl);
-    $httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
-    $curlError = curl_error($curl);
-
-    curl_close($curl);
-
-    idcserver_debug('请求响应', [
-        'http_code' => $httpCode,
-        'response_length' => strlen($response),
-        'curl_errno' => $errno,
-        'curl_error' => $curlError
-    ]);
-
-    if ($errno) {
-        idcserver_debug('CURL错误', [
-            'errno' => $errno,
-            'error' => $curlError,
-            'error_desc' => curl_strerror($errno)
-        ]);
-        return null;
-    }
-
-    $decoded = json_decode($response, true);
-    idcserver_debug('解析响应', ['code' => $decoded['code'] ?? 'NO CODE']);
-    return $decoded;
+    return idcserver_http($params, $request, $path, $payload, $contentType);
 }
 
-// 转换API响应以适配前端
+// 转换API响应以适配前端模板（Go 版详情/列表结构与 Python 版不同）
 function idcserver_TransformAPIResponse($action, $response)
 {
-    if (isset($response['error'])) {
-        return [
-            'code' => 400,
-            'msg' => $response['error']
-        ];
+    if (!is_array($response)) {
+        return ['code' => 500, 'msg' => '服务器返回了无效的响应格式'];
+    }
+    if (isset($response['error']) && !isset($response['msg'])) {
+        $response['msg'] = $response['error'];
+    }
+    if (!isset($response['code']) || $response['code'] != 200) {
+        return $response;
     }
 
-    if (!isset($response['code']) || $response['code'] != 200) {
-        return $response; 
-    }
+    $data = $response['data'] ?? [];
 
     switch ($action) {
         case 'getinfo':
@@ -1439,280 +2074,274 @@ function idcserver_TransformAPIResponse($action, $response)
 
         case 'getstats':
         case 'getinfoall':
-            if (isset($response['data'])) {
-                $data = $response['data'];
-
-                $transformed = [
-                    'code' => 200,
-                    'msg' => '获取容器信息成功',
-                    'data' => [
-                        'hostname' => $data['hostname'] ?? '',
-                        'status' => $data['status'] ?? '',
-                        'ipv4' => $data['ipv4'] ?? '',
-                        'ipv6' => $data['ipv6'] ?? '',
-                        'type' => $data['type'] ?? '',
-                        'created_at' => $data['created_at'] ?? '',
-                        'cpus' => $data['config']['cpus'] ?? 1,
-                        'memory' => $data['memory'] ?? 1024,
-                        'disk' => $data['disk'] ?? 10240,
-                        'config' => [
-                            'cpus' => $data['config']['cpus'] ?? 1,
-                            'memory' => $data['config']['memory'] ?? '1024 MB',
-                            'disk' => $data['config']['disk'] ?? '10240 MB',
-                            'traffic_limit' => $data['config']['traffic_limit'] ?? 0,
-                        ],
-                        'cpu_usage' => $data['cpu_usage'] ?? 0,
-                        'memory_usage' => $data['memory_usage'] ?? '0 B',
-                        'memory_usage_raw' => $data['memory_usage_raw'] ?? 0,
-                        'disk_usage' => $data['disk_usage'] ?? '0 B',
-                        'disk_usage_raw' => $data['disk_usage_raw'] ?? 0,
-                        'traffic_usage' => $data['traffic_usage'] ?? '0 B',
-                        'traffic_usage_raw' => $data['traffic_usage_raw'] ?? 0,
-                        'cpu_percent' => $data['cpu_percent'] ?? 0,
-                        'memory_percent' => $data['memory_percent'] ?? 0,
-                        'disk_percent' => $data['disk_percent'] ?? 0,
-                        'last_update' => date('Y-m-d H:i:s'),
-                        'timestamp' => time(),
-                    ]
-                ];
-
-                return $transformed;
-            }
-            break;
+            return idcserver_buildInfoResponse($response);
 
         case 'gettraffic':
-            if (isset($response['data']['used'])) {
-                return [
-                    'code' => 200,
-                    'msg' => '获取流量使用量成功',
-                    'data' => [
-                        'used' => $response['data']['used'],
-                    ]
-                ];
-            }
-            break;
-        
+            $status = is_array($data) && isset($data['status'][0]) && is_array($data['status'][0])
+                ? $data['status'][0] : [];
+            $usedMb = (int)($status['flu_usage'] ?? 0);
+            return [
+                'code' => 200,
+                'msg'  => '获取流量使用量成功',
+                'data' => [
+                    'used'    => $usedMb * 1024 * 1024,
+                    'used_mb' => $usedMb,
+                ],
+            ];
+
         case 'ipv4list':
-            if (isset($response['data']) && is_array($response['data'])) {
-                return [
-                    'code' => 200,
-                    'msg' => $response['msg'] ?? 'IPv4列表获取成功',
-                    'data' => [
-                        'list' => $response['data'],
-                        'limit' => 0,
-                        'current' => count($response['data']),
-                    ]
-                ];
-            }
-            break;
-        
+            $list = idcserver_mapIPv4List($data);
+            return [
+                'code' => 200,
+                'msg'  => $response['msg'] ?? 'IPv4列表获取成功',
+                'data' => [
+                    'list'    => $list,
+                    'limit'   => 0,
+                    'current' => count($list),
+                ],
+            ];
+
         case 'ipv6list':
-            if (isset($response['data']) && is_array($response['data'])) {
-                return [
-                    'code' => 200,
-                    'msg' => $response['msg'] ?? 'IPv6列表获取成功',
-                    'data' => [
-                        'list' => $response['data'],
-                        'limit' => 0,
-                        'current' => count($response['data']),
-                    ]
-                ];
-            }
-            break;
-        
+            $list = idcserver_mapIPv6List($data);
+            return [
+                'code' => 200,
+                'msg'  => $response['msg'] ?? 'IPv6列表获取成功',
+                'data' => [
+                    'list'    => $list,
+                    'limit'   => 0,
+                    'current' => count($list),
+                ],
+            ];
+
         case 'natlist':
-            if (isset($response['data']) && is_array($response['data'])) {
-                return [
-                    'code' => 200,
-                    'msg' => $response['msg'] ?? 'NAT列表获取成功',
-                    'data' => [
-                        'list' => $response['data'],
-                        'limit' => 0,
-                        'current' => count($response['data']),
-                    ]
-                ];
-            }
-            break;
-        
+            $raw  = is_array($data) ? $data : [];
+            $list = idcserver_mapNATList($raw);
+            return [
+                'code' => 200,
+                'msg'  => $response['msg'] ?? 'NAT列表获取成功',
+                'data' => [
+                    'list'    => $list,
+                    'limit'   => 0,
+                    'current' => count($raw),
+                ],
+            ];
+
         case 'proxylist':
-            if (isset($response['data']) && is_array($response['data'])) {
-                return [
-                    'code' => 200,
-                    'msg' => $response['msg'] ?? 'Proxy列表获取成功',
-                    'data' => [
-                        'list' => $response['data'],
-                        'limit' => 0,
-                        'current' => count($response['data']),
-                    ]
-                ];
-            }
-            break;
+            $list = idcserver_mapProxyList($data);
+            return [
+                'code' => 200,
+                'msg'  => $response['msg'] ?? 'Proxy列表获取成功',
+                'data' => [
+                    'list'    => $list,
+                    'limit'   => 0,
+                    'current' => count($list),
+                ],
+            ];
     }
 
     return $response;
 }
 
+// 把 Go 版 detail（{uuid, config, status}）映射成信息页需要的扁平结构
+function idcserver_buildInfoResponse($response)
+{
+    $container = is_array($response['data'] ?? null) ? $response['data'] : [];
+    $config    = is_array($container['config'] ?? null) ? $container['config'] : [];
+    $status    = (isset($container['status'][0]) && is_array($container['status'][0]))
+        ? $container['status'][0] : [];
+
+    $cpuCores = (int)($config['cpu_num'] ?? 0);
+    if ($cpuCores <= 0) {
+        $cpuCores = (int)($status['cpu_total'] ?? 1);
+    }
+
+    $memTotal = (int)($config['mem_num'] ?? 0);
+    if ($memTotal <= 0) {
+        $memTotal = (int)($status['mem_total'] ?? 0);
+    }
+
+    $hddTotal = (int)($config['hdd_num'] ?? 0);
+    if ($hddTotal <= 0) {
+        $hddTotal = (int)($status['hdd_total'] ?? 0);
+    }
+
+    $fluTotal = (int)($config['flu_num'] ?? 0);
+    if ($fluTotal <= 0) {
+        $fluTotal = (int)($status['flu_total'] ?? 0);
+    }
+
+    $cpuUsage = (float)($status['cpu_usage'] ?? 0);
+    $memUsed  = (int)($status['mem_usage'] ?? 0);
+    $hddUsed  = (int)($status['hdd_usage'] ?? 0);
+    $fluUsed  = (int)($status['flu_usage'] ?? 0);
+
+    $ipv4 = '';
+    $ipv6 = '';
+    $nicAll = $config['nic_all'] ?? [];
+    if (is_array($nicAll)) {
+        foreach ($nicAll as $nic) {
+            if (!is_array($nic)) {
+                continue;
+            }
+            if ($ipv4 === '' && !empty($nic['ip4_addr'])) {
+                $ipv4 = (string)$nic['ip4_addr'];
+            }
+            if ($ipv6 === '' && !empty($nic['ip6_addr'])) {
+                $ipv6 = (string)$nic['ip6_addr'];
+            }
+        }
+    }
+
+    $powerStatus = (string)($status['vm_state'] ?? $status['ac_status'] ?? '');
+    $onUpdate    = (int)($status['on_update'] ?? 0);
+
+    return [
+        'code' => 200,
+        'msg'  => $response['msg'] ?? '获取容器信息成功',
+        'data' => [
+            'hostname'   => (string)($config['vm_uuid'] ?? $container['uuid'] ?? ''),
+            'status'     => $powerStatus,
+            'ipv4'       => $ipv4,
+            'ipv6'       => $ipv6,
+            'type'       => (string)($config['os_name'] ?? ''),
+            'created_at' => '',
+            'config'     => [
+                'cpus'          => $cpuCores,
+                'memory'        => idcserver_formatMB($memTotal),
+                'disk'          => idcserver_formatMB($hddTotal),
+                // 信息页按 GB 计算流量占比
+                'traffic_limit' => $fluTotal > 0 ? round($fluTotal / 1024, 2) : 0,
+            ],
+            'cpu_usage'         => $cpuUsage,
+            'memory_usage'      => idcserver_formatMB($memUsed),
+            'memory_usage_raw'  => $memUsed * 1024 * 1024,
+            'disk_usage'        => idcserver_formatMB($hddUsed),
+            'disk_usage_raw'    => $hddUsed * 1024 * 1024,
+            'traffic_usage'     => idcserver_formatMB($fluUsed),
+            'traffic_usage_raw' => $fluUsed * 1024 * 1024,
+            'cpu_percent'       => $cpuUsage,
+            'memory_percent'    => idcserver_percent($memUsed, $memTotal),
+            'disk_percent'      => idcserver_percent($hddUsed, $hddTotal),
+            'last_update'       => $onUpdate > 0 ? date('Y-m-d H:i:s', $onUpdate) : date('Y-m-d H:i:s'),
+            'timestamp'         => time(),
+        ],
+    ];
+}
+
 // 获取NAT规则列表（对齐Python的API端点）
 function idcserver_natlist($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $requestData = [
-        'url'  => '/api/client/natget/' . $hs_name . '/' . $vm_uuid . '?_t=' . time(),
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/natget/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
-    $res = idcserver_Curl($params, $requestData, 'GET');
+    ], 'GET');
+
     if ($res === null) {
         return ['code' => 500, 'msg' => '连接API服务器失败', 'data' => []];
     }
     return $res;
 }
 
+// 外网端口占用检测（Go 版没有 /api/nat/check，直接在插件侧按现有规则判断）
 function idcserver_natcheck($params)
 {
-    // 先尝试从URL查询参数获取
-    $dport = intval($_GET['dport'] ?? 0);
-    $dtype = strtolower(trim($_GET['dtype'] ?? ''));
-    $hostname = trim($_GET['hostname'] ?? '');
+    $dport = intval($_GET['dport'] ?? ($_POST['dport'] ?? 0));
+    $dtype = strtolower(trim((string)($_GET['dtype'] ?? ($_POST['dtype'] ?? 'tcp'))));
 
-    // 如果GET参数为空，尝试从POST获取
-    if ($dport <= 0) {
-        $dport = intval($_POST['dport'] ?? 0);
-    }
-    if (empty($dtype)) {
-        $dtype = strtolower(trim($_POST['dtype'] ?? 'tcp'));
-    }
-    if (empty($hostname)) {
-        $hostname = trim($_POST['hostname'] ?? '');
-    }
-
-    // 如果还是为空，尝试从原始POST数据解析
-    if ($dport <= 0 || empty($hostname)) {
-        $postRaw = file_get_contents("php://input");
-        if (!empty($postRaw)) {
-            parse_str($postRaw, $input);
-            if ($dport <= 0) {
-                $dport = intval($input['dport'] ?? 0);
-            }
-            if (empty($dtype)) {
-                $dtype = strtolower(trim($input['dtype'] ?? 'tcp'));
-            }
-            if (empty($hostname)) {
-                $hostname = trim($input['hostname'] ?? '');
-            }
-        }
-    }
-
-    // 如果hostname还是空，使用params中的domain
-    if (empty($hostname)) {
-        $hostname = trim($params['domain'] ?? '');
-    }
-
-    idcserver_debug('natcheck参数解析', [
-        'dport' => $dport, 
-        'dtype' => $dtype, 
-        'hostname' => $hostname,
-        'GET' => $_GET,
-        'POST' => $_POST,
-        'raw_input' => file_get_contents("php://input"),
-        'params_domain' => $params['domain'] ?? 'null'
-    ]);
-
-    // 参数验证
     if ($dport <= 0) {
         return ['code' => 400, 'msg' => '缺少端口参数', 'data' => ['available' => false, 'reason' => '缺少端口参数']];
     }
-    if (!in_array($dtype, ['tcp', 'udp'])) {
+    if (!in_array($dtype, ['tcp', 'udp', 'both'], true)) {
         return ['code' => 400, 'msg' => '协议类型错误', 'data' => ['available' => false, 'reason' => '协议类型错误']];
     }
     if ($dport < 10000 || $dport > 65535) {
         return ['code' => 400, 'msg' => '端口范围为10000-65535', 'data' => ['available' => false, 'reason' => '端口范围为10000-65535']];
     }
-    if (empty($hostname)) {
-        return ['code' => 400, 'msg' => '容器标识缺失', 'data' => ['available' => false, 'reason' => '容器标识缺失']];
-    }
 
-    // 使用GET请求调用后端API
-    $queryParams = http_build_query([
-        'hostname' => $hostname,
-        'protocol' => $dtype,
-        'port'     => $dport,
-    ]);
-
-    $requestData = [
-        'url'  => '/api/nat/check?' . $queryParams,
-        'type' => 'application/x-www-form-urlencoded',
-        'data' => '',
-    ];
-
-    $res = idcserver_Curl($params, $requestData, 'GET');
-
-    if ($res === null) {
+    $list = idcserver_rawNATList($params);
+    if (!is_array($list)) {
         return ['code' => 500, 'msg' => '连接服务器失败', 'data' => ['available' => false, 'reason' => '连接服务器失败']];
     }
 
-    if (!isset($res['code'])) {
-        return ['code' => 500, 'msg' => '服务器返回无效数据', 'data' => ['available' => false, 'reason' => '服务器返回无效数据']];
+    foreach ($list as $rule) {
+        if ((int)($rule['wan_port'] ?? 0) === $dport) {
+            return [
+                'code' => 200,
+                'msg'  => '端口已被占用',
+                'data' => ['available' => false, 'reason' => '该外网端口已被其它转发规则占用'],
+            ];
+        }
     }
 
-    return $res;
+    return [
+        'code' => 200,
+        'msg'  => '端口可用',
+        'data' => ['available' => true, 'reason' => ''],
+    ];
 }
 
 // 获取VNC控制台URL（对齐Python的API端点）
 function idcserver_vnc($params) {
-    idcserver_debug('VNC控制台请求', ['domain' => $params['domain']]);
+    idcserver_debug('VNC控制台请求', ['domain' => $params['domain'] ?? null]);
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
     // 检查虚拟机状态
-    $statusData = [
-        'url'  => '/api/client/status/' . $hs_name . '/' . $vm_uuid,
+    $statusRes = idcserver_Curl($params, [
+        'url'  => '/api/client/status/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
-    $statusRes = idcserver_Curl($params, $statusData, 'GET');
+    ], 'GET');
 
     if (!isset($statusRes['code']) || $statusRes['code'] != 200) {
         return ['status' => 'error', 'msg' => $statusRes['msg'] ?? '无法获取虚拟机状态'];
     }
 
     // 检查虚拟机是否运行
-    $statusData2 = $statusRes['data'] ?? [];
+    $statusData = $statusRes['data'] ?? [];
     $vmStatus = '';
-    if (isset($statusData2['power_status'])) {
-        $vmStatus = strtoupper($statusData2['power_status']);
-    } elseif (isset($statusData2[0]['vm_status'])) {
-        $vmStatus = strtoupper($statusData2[0]['vm_status']);
+    if (isset($statusData['power_status'])) {
+        $vmStatus = strtoupper((string)$statusData['power_status']);
+    } elseif (isset($statusData[0]['vm_status'])) {
+        $vmStatus = strtoupper((string)$statusData[0]['vm_status']);
     }
-    if (!in_array($vmStatus, ['RUNNING', 'STARTED'])) {
+    if (!in_array($vmStatus, ['RUNNING', 'STARTED', 'ON_WAKE'], true)) {
         return ['status' => 'error', 'msg' => '虚拟机未运行，无法连接控制台'];
     }
 
-    // 获取VNC访问地址
-    $remoteData = [
-        'url'  => '/api/client/remote/' . $hs_name . '/' . $vm_uuid,
+    // 获取控制台访问地址（Go 版返回 console_url）
+    $remoteRes = idcserver_Curl($params, [
+        'url'  => '/api/client/remote/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
-
-    $remoteRes = idcserver_Curl($params, $remoteData, 'GET');
+    ], 'GET');
 
     if (!isset($remoteRes['code']) || $remoteRes['code'] != 200) {
         return ['status' => 'error', 'msg' => $remoteRes['msg'] ?? '生成控制台访问地址失败'];
     }
 
-    $consoleUrl = $remoteRes['data']['url'] ?? '';
-    if (empty($consoleUrl)) {
-        return ['status' => 'error', 'msg' => '控制台访问地址为空'];
+    $remoteData = is_array($remoteRes['data'] ?? null) ? $remoteRes['data'] : [];
+    $consoleUrl = (string)($remoteData['console_url'] ?? $remoteData['url'] ?? $remoteData['novnc_url'] ?? '');
+    if ($consoleUrl === '') {
+        $reason = (string)($remoteData['console_error'] ?? '');
+        return ['status' => 'error', 'msg' => $reason !== '' ? $reason : '控制台访问地址为空'];
+    }
+    if (!preg_match('#^https?://#i', $consoleUrl)) {
+        $baseUrl = idcserver_buildBaseUrl($params);
+        if ($baseUrl !== '') {
+            $consoleUrl = $baseUrl . '/' . ltrim($consoleUrl, '/');
+        }
     }
 
     return [
         'status' => 'success',
-        'url' => $consoleUrl,
-        'msg' => '控制台连接已准备就绪'
+        'url'    => $consoleUrl,
+        'msg'    => '控制台连接已准备就绪',
     ];
 }
 
@@ -1731,7 +2360,7 @@ function idcserver_AdminButton($params)
 // 后台跳转到QuickIDC管理页面
 function idcserver_QuickIDCManage($params)
 {
-    idcserver_debug('后台QuickIDC管理跳转', ['domain' => $params['domain']]);
+    idcserver_debug('后台QuickIDC管理跳转', ['domain' => $params['domain'] ?? null]);
 
     if (empty($params['domain'])) {
         return ['status' => 'error', 'msg' => '容器域名参数缺失'];
@@ -1756,418 +2385,555 @@ function idcserver_QuickIDCManage($params)
 // 处理流量重置请求
 function idcserver_TrafficReset($params)
 {
-    idcserver_debug('流量重置请求', ['domain' => $params['domain']]);
+    idcserver_debug('流量重置请求', ['domain' => $params['domain'] ?? null]);
 
-    if (empty($params['domain'])) {
+    $vm_uuid = idcserver_vmUuid($params);
+    if ($vm_uuid === '') {
         return ['status' => 'error', 'msg' => '容器域名参数缺失'];
     }
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
 
-    // 通过更新虚拟机配置重置流量（flu_used=0）
-    $data = [
-        'url'  => '/api/client/update/' . $hs_name . '/' . $vm_uuid,
+    // Go 版没有 flu_used 字段，流量周期以上次重置时间戳 flu_last_rst 为准
+    $res = idcserver_JSONCurl($params, [
+        'url'  => '/api/client/update/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => ['flu_used' => 0],
-    ];
-
-    $res = idcserver_JSONCurl($params, $data, 'PUT');
+        'data' => ['flu_last_rst' => time()],
+    ], 'PUT');
 
     if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'msg' => $res['msg'] ?? '流量统计已重置'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? '流量重置失败'];
+        return ['status' => 'success', 'msg' => $res['msg'] ?? '流量计费周期已重置'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? '流量重置失败'];
 }
 
 // 获取IPv6绑定数量（对齐Python的API端点）
-function idcserver_getIPv6BindingCount($params)
+function idcserver_rawNicAll($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid,
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/ipaddr/detail/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
+    ], 'GET');
 
-    $res = idcserver_Curl($params, $data, 'GET');
-
-    if (isset($res['code']) && $res['code'] == 200 && isset($res['data']) && is_array($res['data'])) {
-        return count($res['data']);
+    if (isset($res['code']) && $res['code'] == 200 && is_array($res['data'] ?? null)) {
+        return $res['data'];
     }
-
-    return 0;
+    return null;
 }
 
-// 添加IPv4独立绑定（对齐Python的API端点）
+function idcserver_getIPv6BindingCount($params)
+{
+    $nicAll = idcserver_rawNicAll($params);
+    if ($nicAll === null) {
+        return 0;
+    }
+    return count(idcserver_mapIPv6List($nicAll));
+}
+
+// 添加公网 IPv4（Go 版 /public_ips：从公网池自动分配并下发 1:1 NAT）
 function idcserver_ipv4add($params)
 {
     parse_str(file_get_contents("php://input"), $post);
-
-    $description = trim($post['description'] ?? '');
+    $description = trim((string)($post['description'] ?? ''));
 
     $ipv4_limit = intval($params['configoptions']['ipv4_limit'] ?? 1);
     $current_count = idcserver_getIPv4BindingCount($params);
-    
     if ($current_count >= $ipv4_limit) {
         return ['status' => 'error', 'msg' => "IPv4绑定数量已达到限制（{$ipv4_limit}个），无法添加更多绑定"];
     }
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
-    // 构建NCConfig结构（对齐Python）
-    $nic_data = [
-        'nic_type' => 'bridge',
-        'mac_addr' => generateRandomMac(),
-        'ip4_addr' => '', // 由后端自动分配
-        'ip6_addr' => '',
-        'nic_tips' => $description,
-    ];
-
-    $data = [
-        'url'  => '/api/client/ipaddr/create/' . $hs_name . '/' . $vm_uuid,
+    $res = idcserver_JSONCurl($params, [
+        'url'  => '/api/hosts/' . idcserver_path($hs_name) . '/vms/' . idcserver_path($vm_uuid) . '/public_ips',
         'type' => 'application/json',
-        'data' => $nic_data,
-    ];
-
-    $res = idcserver_JSONCurl($params, $data, 'POST');
+        'data' => ['comment' => $description],
+    ], 'POST');
 
     if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'msg' => $res['msg'] ?? 'IPv4绑定添加成功'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv4绑定添加失败'];
+        $bind = $res['data'] ?? [];
+        $addr = is_array($bind) ? (string)($bind['public_addr'] ?? '') : '';
+        return [
+            'status' => 'success',
+            'msg'    => $addr !== '' ? "公网IPv4分配成功: {$addr}" : ($res['msg'] ?? 'IPv4绑定添加成功'),
+        ];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv4绑定添加失败'];
 }
 
-// 删除IPv4独立绑定（对齐Python的API端点）
+// 删除公网 IPv4（模板提交 public_ipv4，Go 版按地址删除）
 function idcserver_ipv4del($params)
 {
     parse_str(file_get_contents("php://input"), $post);
 
-    $nic_index = intval($post['nic_index'] ?? -1);
-
-    if ($nic_index < 0) {
-        return ['status' => 'error', 'msg' => '缺少网卡索引参数'];
+    $addr = trim((string)($post['public_ipv4'] ?? $post['public_addr'] ?? ''));
+    if ($addr === '') {
+        return ['status' => 'error', 'msg' => '缺少公网IPv4地址'];
     }
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
-    $data = [
-        'url'  => '/api/client/ipaddr/delete/' . $hs_name . '/' . $vm_uuid . '/' . $nic_index,
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/hosts/' . idcserver_path($hs_name) . '/vms/' . idcserver_path($vm_uuid) . '/public_ips/' . idcserver_path($addr),
         'type' => 'application/x-www-form-urlencoded',
-        'data' => '',
-    ];
-
-    $res = idcserver_Curl($params, $data, 'DELETE');
+        'data' => [],
+    ], 'DELETE');
 
     if (isset($res['code']) && $res['code'] == 200) {
         return ['status' => 'success', 'msg' => $res['msg'] ?? 'IPv4绑定删除成功'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv4绑定删除失败'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv4绑定删除失败'];
 }
 
-// 获取IPv4绑定列表（对齐Python的API端点）
+// 获取公网 IPv4 绑定列表
 function idcserver_ipv4list($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid,
-        'type' => 'application/x-www-form-urlencoded', 
-        'data' => [],
-    ];
-
-    $res = idcserver_Curl($params, $data, 'GET');
-
+    $res = idcserver_publicIPList($params);
     if (isset($res['code']) && $res['code'] == 200) {
         $ipv4_limit = intval($params['configoptions']['ipv4_limit'] ?? 1);
-        $current_count = count($res['data'] ?? []);
-        
+        $list = idcserver_mapIPv4List($res['data'] ?? []);
+
         return [
-            'status' => 'success', 
-            'data' => [
-                'list' => $res['data'] ?? [],
-                'limit' => $ipv4_limit,
-                'current' => $current_count,
+            'status' => 'success',
+            'code'   => 200,
+            'msg'    => $res['msg'] ?? 'IPv4绑定列表获取成功',
+            'data'   => [
+                'list'    => $list,
+                'limit'   => $ipv4_limit,
+                'current' => count($list),
             ],
         ];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv4绑定列表获取失败'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv4绑定列表获取失败'];
 }
 
-// 获取IPv4绑定数量（对齐Python的API端点）
 function idcserver_getIPv4BindingCount($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid,
-        'type' => 'application/x-www-form-urlencoded',
-        'data' => [],
-    ];
-
-    $res = idcserver_Curl($params, $data, 'GET');
-
-    if (isset($res['code']) && $res['code'] == 200 && isset($res['data'])) {
-        return count($res['data']);
+    $res = idcserver_publicIPList($params);
+    if (isset($res['code']) && $res['code'] == 200) {
+        return count(idcserver_mapIPv4List($res['data'] ?? []));
     }
-
     return 0;
 }
 
-// 添加IPv6独立绑定（对齐Python的API端点）
+// 添加独立 IPv6：Go 版通过新增 nic_type=pub 的网卡从公网 IPv6 池分配
 function idcserver_ipv6add($params)
 {
-    $network_mode = $params['configoptions']['network_mode'] ?? 'mode1';
-    if (!in_array($network_mode, ['mode4', 'mode6', 'mode7'])) {
-        return ['status' => 'error', 'msg' => 'IPv6独立绑定功能未启用，请联系管理员配置为模式4、模式6或模式7。'];
-    }
-    
     parse_str(file_get_contents("php://input"), $post);
-
-    $description = trim($post['description'] ?? '');
+    $description = trim((string)($post['description'] ?? ''));
 
     $ipv6_limit = intval($params['configoptions']['ipv6_limit'] ?? 1);
     $current_count = idcserver_getIPv6BindingCount($params);
-    
     if ($current_count >= $ipv6_limit) {
         return ['status' => 'error', 'msg' => "IPv6绑定数量已达到限制（{$ipv6_limit}个），无法添加更多绑定"];
     }
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
-    // 构建NCConfig结构（对齐Python）
-    $nic_data = [
-        'nic_type' => 'bridge',
-        'mac_addr' => generateRandomMac(),
+    $nicData = [
+        'nic_type' => 'pub',
+        'mac_addr' => '',
         'ip4_addr' => '',
-        'ip6_addr' => '', // 由后端自动分配
+        'ip6_addr' => '', // 由主控从公网 IPv6 池自动分配
         'nic_tips' => $description,
     ];
 
-    $data = [
-        'url'  => '/api/client/ipaddr/create/' . $hs_name . '/' . $vm_uuid,
+    $res = idcserver_JSONCurl($params, [
+        'url'  => '/api/client/ipaddr/create/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => $nic_data,
-    ];
-
-    $res = idcserver_JSONCurl($params, $data, 'POST');
+        'data' => $nicData,
+    ], 'POST');
 
     if (isset($res['code']) && $res['code'] == 200) {
+        // Go 版在主机未配置 IPv6 池时可能只加网卡不分配地址，这里复核一次
+        $nicAll = idcserver_rawNicAll($params);
+        if ($nicAll !== null) {
+            $list = idcserver_mapIPv6List($nicAll);
+            if (count($list) <= $current_count) {
+                return ['status' => 'error', 'msg' => '主控未分配 IPv6 地址，请检查主机公网 IPv6 地址池配置'];
+            }
+            $last = end($list);
+            if (is_array($last) && !empty($last['public_ipv6'])) {
+                return ['status' => 'success', 'msg' => 'IPv6绑定添加成功: ' . $last['public_ipv6']];
+            }
+        }
         return ['status' => 'success', 'msg' => $res['msg'] ?? 'IPv6绑定添加成功'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv6绑定添加失败'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv6绑定添加失败'];
 }
 
-// 删除IPv6独立绑定（对齐Python的API端点）
+// 删除独立 IPv6：按 IPv6 地址找到对应网卡，再按网卡名删除
 function idcserver_ipv6del($params)
 {
     parse_str(file_get_contents("php://input"), $post);
 
-    $nic_index = intval($post['nic_index'] ?? -1);
+    $nicName = trim((string)($post['nic_name'] ?? $post['nic_index'] ?? ''));
+    $address = trim((string)($post['public_ipv6'] ?? ''));
 
-    if ($nic_index < 0) {
-        return ['status' => 'error', 'msg' => '缺少网卡索引参数'];
+    if ($nicName === '' && $address === '') {
+        return ['status' => 'error', 'msg' => '缺少IPv6地址或网卡名称'];
     }
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    if ($nicName === '' && $address !== '') {
+        $nicAll = idcserver_rawNicAll($params);
+        if ($nicAll === null) {
+            return ['status' => 'error', 'msg' => '获取网卡列表失败'];
+        }
+        foreach ($nicAll as $name => $nic) {
+            if (!is_array($nic)) {
+                continue;
+            }
+            if (strtolower((string)($nic['nic_type'] ?? 'nat')) !== 'pub') {
+                continue;
+            }
+            if (trim((string)($nic['ip6_addr'] ?? '')) === $address) {
+                $nicName = (string)$name;
+                break;
+            }
+        }
+    }
 
-    $data = [
-        'url'  => '/api/client/ipaddr/delete/' . $hs_name . '/' . $vm_uuid . '/' . $nic_index,
+    if ($nicName === '') {
+        return ['status' => 'error', 'msg' => '未找到对应的IPv6网卡'];
+    }
+
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/ipaddr/delete/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid) . '/' . idcserver_path($nicName),
         'type' => 'application/x-www-form-urlencoded',
-        'data' => '',
-    ];
-
-    $res = idcserver_Curl($params, $data, 'DELETE');
+        'data' => [],
+    ], 'DELETE');
 
     if (isset($res['code']) && $res['code'] == 200) {
         return ['status' => 'success', 'msg' => $res['msg'] ?? 'IPv6绑定删除成功'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv6绑定删除失败'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? 'IPv6绑定删除失败'];
 }
 
-// 获取IPv6绑定列表（对齐Python的API端点）
+// 获取独立 IPv6 绑定列表
 function idcserver_ipv6list($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/ipaddr/detail/' . $hs_name . '/' . $vm_uuid,
-        'type' => 'application/x-www-form-urlencoded', 
-        'data' => [],
-    ];
-
-    $res = idcserver_Curl($params, $data, 'GET');
-
-    if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'data' => $res['data'] ?? [], 'msg' => $res['msg'] ?? ''];
-    } else {
-        return ['status' => 'error', 'data' => [], 'msg' => $res['msg'] ?? '获取IPv6绑定列表失败'];
+    $nicAll = idcserver_rawNicAll($params);
+    if ($nicAll === null) {
+        return ['status' => 'error', 'data' => [], 'msg' => '获取IPv6绑定列表失败'];
     }
+
+    $list = idcserver_mapIPv6List($nicAll);
+    $ipv6_limit = intval($params['configoptions']['ipv6_limit'] ?? 1);
+
+    return [
+        'status' => 'success',
+        'code'   => 200,
+        'msg'    => 'IPv6绑定列表获取成功',
+        'data'   => [
+            'list'    => $list,
+            'limit'   => $ipv6_limit,
+            'current' => count($list),
+        ],
+    ];
 }
 
-// 添加反向代理（对齐Python的API端点和WebProxy结构）
+// 解析反向代理目标地址（支持 host:port、http(s)://host:port、[IPv6]:port）
+function idcserver_parseProxyTarget($target)
+{
+    $target = trim((string)$target);
+    $scheme = 'http';
+    if (preg_match('#^(https?)://#i', $target, $m)) {
+        $scheme = strtolower($m[1]);
+        $target = substr($target, strlen($m[0]));
+    }
+    $target = preg_replace('#/.*$#', '', $target);
+
+    $host = $target;
+    $port = $scheme === 'https' ? 443 : 80;
+
+    if (preg_match('/^\[([^\]]+)\](?::(\d+))?$/', $target, $m)) {
+        $host = $m[1];
+        if (!empty($m[2])) {
+            $port = (int)$m[2];
+        }
+    } elseif (substr_count($target, ':') === 1) {
+        list($host, $portText) = explode(':', $target, 2);
+        $port = (int)$portText;
+    }
+
+    if ($port <= 0 || $port > 65535) {
+        return ['', $scheme === 'https' ? 443 : 80, $scheme];
+    }
+
+    return [trim($host), $port, $scheme];
+}
+
+function idcserver_proxyIsHttps($post)
+{
+    $sslEnabled = strtolower(trim((string)($post['ssl_enabled'] ?? '')));
+    $enableSsl  = strtolower(trim((string)($post['enable_ssl'] ?? '')));
+    return in_array($sslEnabled, ['true', '1', 'on', 'yes'], true)
+        || in_array($enableSsl, ['true', '1', 'on', 'yes'], true);
+}
+
+function idcserver_rawProxyList($params)
+{
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/proxys/detail/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
+        'type' => 'application/x-www-form-urlencoded',
+        'data' => [],
+    ], 'GET');
+
+    if (isset($res['code']) && $res['code'] == 200 && is_array($res['data'] ?? null)) {
+        return $res['data'];
+    }
+    return null;
+}
+
+// 添加反向代理（Go 版 /proxys/create 接收 domain/backend_ip/backend_port/ssl_enabled）
 function idcserver_proxyadd($params)
 {
     parse_str(file_get_contents("php://input"), $post);
 
-    $domain = trim($post['domain'] ?? '');
-    $lan_port = intval($post['container_port'] ?? 80);
-    $description = trim($post['description'] ?? '');
-    $is_https = ($post['ssl_enabled'] ?? 'false') === 'true';
+    $domain = trim((string)($post['domain'] ?? ''));
+    $description = trim((string)($post['description'] ?? ''));
+    $isHttps = idcserver_proxyIsHttps($post);
 
-    if (empty($domain)) {
+    if ($domain === '') {
         return ['status' => 'error', 'msg' => '请输入域名'];
     }
-
-    // 验证域名格式
     if (!preg_match('/^([a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/', $domain)) {
         return ['status' => 'error', 'msg' => '域名格式无效'];
     }
 
-    // 检查数量限制
     $proxy_limit = intval($params['configoptions']['proxy_limit'] ?? 1);
-    $current_count = idcserver_getProxyCount($params);
-    
-    if ($current_count >= $proxy_limit) {
+    if (idcserver_getProxyCount($params) >= $proxy_limit) {
         return ['status' => 'error', 'msg' => "已达到反向代理数量上限（{$proxy_limit}个），无法继续添加"];
     }
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
+    list($backendHost, $backendPort, $scheme) = idcserver_parseProxyTarget($post['target'] ?? '');
+    if ($scheme === 'https') {
+        $isHttps = true;
+    }
+    if ($backendHost === '' || in_array(strtolower($backendHost), ['localhost', '127.0.0.1', '::1'], true)) {
+        // 模板默认填 127.0.0.1，实际代理运行在主控侧，应指向虚拟机主 IPv4
+        $primary = idcserver_primaryIPv4($params);
+        if ($primary !== '') {
+            $backendHost = $primary;
+        }
+    }
+    if ($backendHost === '') {
+        return ['status' => 'error', 'msg' => '无法确定后端地址，请填写目标地址'];
+    }
 
-    // 构建WebProxy结构（对齐Python）
-    $proxy_data = [
-        'web_addr' => $domain,
-        'lan_port' => $lan_port,
-        'lan_addr' => '', // 由后端自动填充
-        'wan_addr' => '', // 由后端自动填充
-        'is_https' => $is_https,
-        'web_tips' => $description,
-    ];
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
 
-    $data = [
-        'url'  => '/api/client/proxys/create/' . $hs_name . '/' . $vm_uuid,
+    $res = idcserver_JSONCurl($params, [
+        'url'  => '/api/client/proxys/create/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid),
         'type' => 'application/json',
-        'data' => $proxy_data,
-    ];
-
-    $res = idcserver_JSONCurl($params, $data, 'POST');
+        'data' => [
+            'domain'       => $domain,
+            'backend_ip'   => $backendHost,
+            'backend_port' => $backendPort,
+            'ssl_enabled'  => $isHttps,
+            'description'  => $description,
+        ],
+    ], 'POST');
 
     if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'msg' => '反向代理添加成功'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? '添加反向代理失败'];
+        return ['status' => 'success', 'msg' => $res['msg'] ?? '反向代理添加成功'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? '添加反向代理失败'];
 }
 
-// 删除反向代理（对齐Python的API端点）
+// 编辑反向代理（模板的 proxyedit 动作）
+function idcserver_proxyedit($params)
+{
+    parse_str(file_get_contents("php://input"), $post);
+
+    $domain = trim((string)($post['domain'] ?? ''));
+    if ($domain === '') {
+        return ['status' => 'error', 'msg' => '请输入域名'];
+    }
+
+    $list = idcserver_rawProxyList($params);
+    if ($list === null) {
+        return ['status' => 'error', 'msg' => '获取反向代理列表失败'];
+    }
+
+    $targetIndex = -1;
+    if (isset($post['proxy_id']) && $post['proxy_id'] !== '') {
+        $targetIndex = intval($post['proxy_id']);
+    } elseif (isset($post['proxy_index']) && $post['proxy_index'] !== '') {
+        $targetIndex = intval($post['proxy_index']);
+    }
+    $index = -1;
+    if ($targetIndex >= 0 && isset($list[$targetIndex])) {
+        $index = $targetIndex;
+    } else {
+        foreach ($list as $i => $item) {
+            $existing = (string)($item['domain'] ?? $item['web_addr'] ?? '');
+            if ($existing === $domain) {
+                $index = $i;
+                break;
+            }
+        }
+    }
+
+    if ($index < 0) {
+        return ['status' => 'error', 'msg' => '未找到要编辑的反向代理'];
+    }
+
+    $description = trim((string)($post['description'] ?? ''));
+    $isHttps = idcserver_proxyIsHttps($post);
+    list($backendHost, $backendPort, $scheme) = idcserver_parseProxyTarget($post['target'] ?? '');
+    if ($scheme === 'https') {
+        $isHttps = true;
+    }
+    if ($backendHost === '' || in_array(strtolower($backendHost), ['localhost', '127.0.0.1', '::1'], true)) {
+        $primary = idcserver_primaryIPv4($params);
+        if ($primary !== '') {
+            $backendHost = $primary;
+        }
+    }
+
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_JSONCurl($params, [
+        'url'  => '/api/client/proxys/update/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid) . '/' . intval($index),
+        'type' => 'application/json',
+        'data' => [
+            'domain'       => $domain,
+            'backend_ip'   => $backendHost,
+            'backend_port' => $backendPort,
+            'ssl_enabled'  => $isHttps,
+            'description'  => $description,
+        ],
+    ], 'PUT');
+
+    if (isset($res['code']) && $res['code'] == 200) {
+        return ['status' => 'success', 'msg' => $res['msg'] ?? '反向代理更新成功'];
+    }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? '更新反向代理失败'];
+}
+
+// 删除反向代理（模板提交 domain，Go 版按索引删除）
 function idcserver_proxydel($params)
 {
     parse_str(file_get_contents("php://input"), $post);
 
-    $proxy_index = intval($post['proxy_index'] ?? -1);
+    $index = -1;
+    if (isset($post['proxy_index']) && $post['proxy_index'] !== '') {
+        $index = intval($post['proxy_index']);
+    } elseif (isset($post['proxy_id']) && $post['proxy_id'] !== '') {
+        $index = intval($post['proxy_id']);
+    }
+    $domain = trim((string)($post['domain'] ?? ''));
 
-    if ($proxy_index < 0) {
-        return ['status' => 'error', 'msg' => '缺少代理索引参数'];
+    if ($index < 0) {
+        if ($domain === '') {
+            return ['status' => 'error', 'msg' => '缺少代理索引或域名参数'];
+        }
+        $list = idcserver_rawProxyList($params);
+        if ($list === null) {
+            return ['status' => 'error', 'msg' => '获取反向代理列表失败'];
+        }
+        foreach ($list as $i => $item) {
+            $existing = (string)($item['domain'] ?? $item['web_addr'] ?? '');
+            if ($existing === $domain) {
+                $index = $i;
+                break;
+            }
+        }
     }
 
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-
-    $data = [
-        'url'  => '/api/client/proxys/delete/' . $hs_name . '/' . $vm_uuid . '/' . $proxy_index,
-        'type' => 'application/x-www-form-urlencoded',
-        'data' => '',
-    ];
-
-    $res = idcserver_Curl($params, $data, 'DELETE');
-
-    if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'msg' => '反向代理删除成功'];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? '删除反向代理失败'];
+    if ($index < 0) {
+        return ['status' => 'error', 'msg' => '未找到要删除的反向代理'];
     }
-}
 
-// 获取反向代理列表（对齐Python的API端点）
-function idcserver_proxylist($params)
-{
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/proxys/detail/' . $hs_name . '/' . $vm_uuid,
+    $hs_name = idcserver_hostName($params);
+    $vm_uuid = idcserver_vmUuid($params);
+
+    $res = idcserver_Curl($params, [
+        'url'  => '/api/client/proxys/delete/' . idcserver_path($hs_name) . '/' . idcserver_path($vm_uuid) . '/' . intval($index),
         'type' => 'application/x-www-form-urlencoded',
         'data' => [],
-    ];
-
-    $res = idcserver_Curl($params, $data, 'GET');
+    ], 'DELETE');
 
     if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'data' => $res['data'] ?? [], 'msg' => $res['msg'] ?? ''];
-    } else {
-        return ['status' => 'error', 'data' => [], 'msg' => $res['msg'] ?? '获取反向代理列表失败'];
+        return ['status' => 'success', 'msg' => $res['msg'] ?? '反向代理删除成功'];
     }
+
+    return ['status' => 'error', 'msg' => $res['msg'] ?? '删除反向代理失败'];
 }
 
-// 检查域名是否可用
+// 获取反向代理列表
+function idcserver_proxylist($params)
+{
+    $list = idcserver_rawProxyList($params);
+    if ($list === null) {
+        return ['status' => 'error', 'data' => [], 'msg' => '获取反向代理列表失败'];
+    }
+
+    return ['status' => 'success', 'code' => 200, 'data' => $list, 'msg' => '反向代理列表获取成功'];
+}
+
+// 检查域名是否可用（Go 版没有 /api/proxy/check，按当前列表判断重复）
 function idcserver_proxycheck($params)
 {
     parse_str(file_get_contents("php://input"), $post);
-    
-    $domain = trim($post['domain'] ?? '');
-    
-    if (empty($domain)) {
+    $domain = trim((string)($post['domain'] ?? ($_GET['domain'] ?? ($_POST['domain'] ?? ''))));
+
+    if ($domain === '') {
         return ['status' => 'error', 'msg' => '请输入域名'];
     }
-    
-    $data = [
-        'url'  => '/api/proxy/check?domain=' . urlencode($domain),
-        'type' => 'application/x-www-form-urlencoded',
-        'data' => [],
-    ];
-    
-    $res = idcserver_Curl($params, $data, 'GET');
-    
-    if (isset($res['code']) && $res['code'] == 200) {
-        return ['status' => 'success', 'data' => $res['data'] ?? [], 'msg' => $res['msg'] ?? ''];
-    } else {
-        return ['status' => 'error', 'msg' => $res['msg'] ?? '检查域名失败'];
+
+    $list = idcserver_rawProxyList($params);
+    if ($list === null) {
+        return ['status' => 'error', 'msg' => '检查域名失败'];
     }
+
+    foreach ($list as $item) {
+        $existing = (string)($item['domain'] ?? $item['web_addr'] ?? '');
+        if ($existing === $domain) {
+            return [
+                'status' => 'success',
+                'code'   => 200,
+                'msg'    => '域名已被占用',
+                'data'   => ['available' => false, 'reason' => '域名已存在'],
+            ];
+        }
+    }
+
+    return [
+        'status' => 'success',
+        'code'   => 200,
+        'msg'    => '域名可用',
+        'data'   => ['available' => true, 'reason' => ''],
+    ];
 }
 
-// 获取反向代理数量（对齐Python的API端点）
+// 获取反向代理数量
 function idcserver_getProxyCount($params)
 {
-    $hs_name = $params['configoptions']['host_name'] ?? 'default';
-    $vm_uuid = $params['domain'];
-    
-    $data = [
-        'url'  => '/api/client/proxys/detail/' . $hs_name . '/' . $vm_uuid,
-        'type' => 'application/x-www-form-urlencoded',
-        'data' => [],
-    ];
-
-    $res = idcserver_Curl($params, $data, 'GET');
-
-    if (isset($res['code']) && $res['code'] == 200 && is_array($res['data'])) {
-        return count($res['data']);
-    }
-
-    return 0;
+    $list = idcserver_rawProxyList($params);
+    return $list === null ? 0 : count($list);
 }

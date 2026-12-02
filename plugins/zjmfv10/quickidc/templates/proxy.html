@@ -1,0 +1,182 @@
+<div class="qc-wrap">
+    <link rel="stylesheet" href="/plugins/server/idcsmart_common/module/quickidc/templates/common.css">
+    <div class="qc-msg" id="qc-msg"></div>
+
+    {if $error_msg}
+    <div class="qc-alert">{$error_msg}</div>
+    {/if}
+
+    <div class="qc-card">
+        <div class="qc-card-head">
+            <span>反向代理</span>
+            <span class="qc-muted">已使用 {$current_count} / {$proxy_limit}</span>
+        </div>
+
+        <form class="qc-form" id="qc-proxy-form">
+            <input type="hidden" name="proxy_index" id="qc-proxy-index" value="">
+            <div class="qc-field">
+                <label>域名</label>
+                <input class="qc-input" type="text" name="domain" id="qc-proxy-domain" required placeholder="如 app.example.com">
+            </div>
+            <div class="qc-field">
+                <label>目标地址</label>
+                <input class="qc-input" type="text" name="target" id="qc-proxy-target" required placeholder="如 127.0.0.1:8080">
+            </div>
+            <div class="qc-field">
+                <label>备注</label>
+                <input class="qc-input" type="text" name="description" id="qc-proxy-desc" maxlength="120" placeholder="可选">
+            </div>
+            <div class="qc-field">
+                <label>HTTPS</label>
+                <label class="qc-check">
+                    <input type="checkbox" name="ssl_enabled" id="qc-proxy-ssl" value="1">
+                    启用
+                </label>
+            </div>
+            <div class="qc-field">
+                <label>&nbsp;</label>
+                <button class="qc-btn qc-btn-primary" type="submit" id="qc-proxy-submit">添加代理</button>
+            </div>
+            <div class="qc-field" id="qc-proxy-cancel-wrap" style="display:none;">
+                <label>&nbsp;</label>
+                <button class="qc-btn" type="button" id="qc-proxy-cancel">取消编辑</button>
+            </div>
+        </form>
+
+        <div class="qc-table-wrap">
+            <table class="qc-table">
+                <thead>
+                <tr>
+                    <th>域名</th>
+                    <th>后端地址</th>
+                    <th>HTTPS</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                </tr>
+                </thead>
+                <tbody>
+                {if $list}
+                {foreach $list as $vo}
+                <tr>
+                    <td><code>{$vo.domain}</code></td>
+                    <td>{$vo.backend_ip}:{$vo.backend_port}</td>
+                    <td>
+                        {if $vo.ssl_enabled}
+                        <span class="qc-badge qc-status-on">已开启</span>
+                        {else /}
+                        <span class="qc-badge qc-status-off">未开启</span>
+                        {/if}
+                    </td>
+                    <td class="qc-desc">{$vo.description}</td>
+                    <td class="qc-nowrap">
+                        <button class="qc-btn qc-btn-sm qc-proxy-edit" type="button"
+                                data-index="{$vo.proxy_index}"
+                                data-domain="{$vo.domain}"
+                                data-target="{$vo.target}"
+                                data-desc="{$vo.description}"
+                                data-ssl="{if $vo.ssl_enabled}1{else /}0{/if}">编辑</button>
+                        <button class="qc-btn qc-btn-danger qc-btn-sm qc-proxy-del" type="button"
+                                data-index="{$vo.proxy_index}" data-domain="{$vo.domain}">删除</button>
+                    </td>
+                </tr>
+                {/foreach}
+                {else /}
+                <tr>
+                    <td colspan="5" class="qc-empty">暂无反向代理</td>
+                </tr>
+                {/if}
+                </tbody>
+            </table>
+        </div>
+        <p class="qc-tip">目标地址填写实例内服务监听的地址和端口，例如 127.0.0.1:8080；主控会自动替换为实例内网 IP。</p>
+    </div>
+
+    <script>window.QC_API = "{$MODULE_CUSTOM_API}";</script>
+    <script src="/plugins/server/idcsmart_common/module/quickidc/templates/common.js"></script>
+    <script>
+        (function () {
+            var form = document.getElementById('qc-proxy-form');
+            var indexInput = document.getElementById('qc-proxy-index');
+            var domainInput = document.getElementById('qc-proxy-domain');
+            var targetInput = document.getElementById('qc-proxy-target');
+            var descInput = document.getElementById('qc-proxy-desc');
+            var sslInput = document.getElementById('qc-proxy-ssl');
+            var submitButton = document.getElementById('qc-proxy-submit');
+            var cancelWrap = document.getElementById('qc-proxy-cancel-wrap');
+            var cancelButton = document.getElementById('qc-proxy-cancel');
+
+            function resetForm() {
+                form.reset();
+                indexInput.value = '';
+                submitButton.textContent = '添加代理';
+                cancelWrap.style.display = 'none';
+            }
+
+            if (form) {
+                form.addEventListener('submit', function (event) {
+                    event.preventDefault();
+                    var func = indexInput.value === '' ? 'proxyAdd' : 'proxyEdit';
+                    var payload = {};
+                    payload.domain = domainInput.value;
+                    payload.target = targetInput.value;
+                    payload.description = descInput.value;
+                    payload.ssl_enabled = sslInput.checked ? 1 : 0;
+                    if (indexInput.value !== '') {
+                        payload.proxy_index = indexInput.value;
+                    }
+                    qcBusy(submitButton, true);
+                    qcPost(func, payload).then(function (res) {
+                        qcBusy(submitButton, false);
+                        if (res && res.status == 200) {
+                            qcShow('保存成功，正在刷新...', true);
+                            qcRefresh();
+                        } else {
+                            qcShow((res && res.msg) || '保存失败', false);
+                        }
+                    }).catch(function () {
+                        qcBusy(submitButton, false);
+                        qcShow('网络请求失败', false);
+                    });
+                });
+            }
+
+            if (cancelButton) {
+                cancelButton.addEventListener('click', resetForm);
+            }
+
+            document.querySelectorAll('.qc-proxy-edit').forEach(function (button) {
+                button.addEventListener('click', function () {
+                    indexInput.value = button.dataset.index;
+                    domainInput.value = button.dataset.domain;
+                    targetInput.value = button.dataset.target;
+                    descInput.value = button.dataset.desc;
+                    sslInput.checked = button.dataset.ssl === '1';
+                    submitButton.textContent = '保存修改';
+                    cancelWrap.style.display = '';
+                    domainInput.focus();
+                });
+            });
+
+            document.querySelectorAll('.qc-proxy-del').forEach(function (button) {
+                button.addEventListener('click', function () {
+                    if (!confirm('确定删除该反向代理吗？')) {
+                        return;
+                    }
+                    qcBusy(button, true);
+                    qcPost('proxyDel', {'proxy_index': button.dataset.index}).then(function (res) {
+                        qcBusy(button, false);
+                        if (res && res.status == 200) {
+                            qcShow('删除成功，正在刷新...', true);
+                            qcRefresh();
+                        } else {
+                            qcShow((res && res.msg) || '删除失败', false);
+                        }
+                    }).catch(function () {
+                        qcBusy(button, false);
+                        qcShow('网络请求失败', false);
+                    });
+                });
+            });
+        })();
+    </script>
+</div>

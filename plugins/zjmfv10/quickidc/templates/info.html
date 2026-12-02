@@ -1,0 +1,75 @@
+<div class="qc-wrap">
+    <link rel="stylesheet" href="/plugins/server/idcsmart_common/module/quickidc/templates/common.css">
+
+    <div class="qc-card">
+        <div class="qc-card-head">
+            <span>实例信息</span>
+            <span class="qc-badge qc-status-{$status_class}">{$status_text}</span>
+        </div>
+        <div class="qc-card-body">
+            {if $error_msg}
+            <div class="qc-alert">{$error_msg}</div>
+            {/if}
+
+            <div class="qc-grid">
+                <div class="qc-item">
+                    <div class="qc-label">实例标识</div>
+                    <div class="qc-value">{$vm_uuid}</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">操作系统</div>
+                    <div class="qc-value">{$os}</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">CPU</div>
+                    <div class="qc-value">{$cpu} 核</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">内存</div>
+                    <div class="qc-value">{$memory}</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">硬盘</div>
+                    <div class="qc-value">{$disk}</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">带宽（上/下）</div>
+                    <div class="qc-value">{$speed_u} / {$speed_d} Mbps</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">流量（已用/上限）</div>
+                    <div class="qc-value">{$traffic_used} / {$traffic_limit}</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">IPv4（公网/内网）</div>
+                    <div class="qc-value">{$ipv4}</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">IPv6（公网/内网）</div>
+                    <div class="qc-value">{$ipv6}</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">系统账号</div>
+                    <div class="qc-value">{$username}</div>
+                </div>
+                <div class="qc-item">
+                    <div class="qc-label">系统密码</div>
+                    <div class="qc-value"><code>{$password}</code></div>
+                </div>
+            </div>
+
+            <div class="qc-actions">
+                {if $console_url}
+                <a class="qc-btn qc-btn-primary" href="{$console_url}" target="_blank" rel="noopener">打开控制台</a>
+                {/if}
+                {if $jump_url}
+                <a class="qc-btn" href="{$jump_url}" target="_blank" rel="noopener">QuickIDC 管理</a>
+                {/if}
+                {if $console_error}
+                <span class="qc-muted">{$console_error}</span>
+                {/if}
+            </div>
+            <p class="qc-tip">控制台需要实例处于运行状态；如无法打开，请先在面板中开机或稍后重试。</p>
+        </div>
+    </div>
+</div>
